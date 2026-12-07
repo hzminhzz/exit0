@@ -21,7 +21,7 @@
       "blockedPermissions": ["android.permission.SYSTEM_ALERT_WINDOW"],
       "predictiveBackGestureEnabled": false,
       "package": "com.exit0.app",
-      "versionCode": 3
+      "versionCode": 4
     },
     "web": {
       "output": "static",

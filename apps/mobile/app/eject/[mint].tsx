@@ -42,12 +42,21 @@ export default function EjectScreen() {
   const params = useLocalSearchParams<{
     mint: string
     drill?: string
+    sim?: string
+    mode?: string
     status?: string
     symbol?: string
   }>()
 
   const mint = params.mint || ''
   const isDrill = params.drill === '1'
+  const isSimulated = params.sim === '1'
+  const isAnySim = isDrill || isSimulated
+  const simLabel = isDrill
+    ? '[DRILL — SIMULATED]'
+    : params.mode === 'shadow'
+      ? '[SHADOW — SIMULATED]'
+      : '[SYNTHETIC — SIMULATED]'
   const initialStatus = params.status || 'Red'
   const [session, setSession] = useState<Exit0Session | null>(null)
   const [target, setTarget] = useState<SafeHarborTarget>('Usdc')
@@ -64,7 +73,7 @@ export default function EjectScreen() {
   }, [])
 
   const quoteQuery = useQuery({
-    queryKey: ['eject-quote', session?.wallet, mint, target, slippageBps, isDrill],
+    queryKey: ['eject-quote', session?.wallet, mint, target, slippageBps, isDrill, isSimulated],
     enabled: Boolean(session?.token && mint && phase === 'ready'),
     refetchInterval: 25000,
     queryFn: async () => {
@@ -74,6 +83,7 @@ export default function EjectScreen() {
         target,
         slippageBps,
         isDrill,
+        isSimulated,
         drillMode: isDrill ? 'simulate' : 'mainnet',
       })
     },
@@ -99,22 +109,25 @@ export default function EjectScreen() {
         target,
         slippageBps,
         isDrill,
+        isSimulated,
         drillMode: isDrill ? 'simulate' : 'mainnet',
       })
 
       if (prepared.isDrillSim) {
-        setStatusMessage(
-          `Simulation verified (${prepared.simulation.unitsConsumed} CU). Settling [DRILL — SIMULATED]...`,
-        )
+        const badge = prepared.simBadge || simLabel
+        setStatusMessage(`Route verified (${prepared.simulation.unitsConsumed} CU). Settling ${badge}...`)
         const settled = await submitEjectOutcome(session.token, {
           mint,
           outcome: 'drill-simulated',
-          isDrill: true,
+          isDrill,
+          isSimulated,
         })
         if (settled.status === 'Ejected') {
           void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success)
           setPhase('ejected')
-          setStatusMessage('[DRILL — SIMULATED] Emergency eject verified with zero SOL spent.')
+          setStatusMessage(
+            `${settled.badge || badge} Emergency eject verified with zero SOL spent${isSimulated ? ' — Safe Harbor balance updated.' : '.'}`,
+          )
           await queryClient.invalidateQueries({ queryKey: ['wallet-positions', session.wallet] })
           return
         }
@@ -219,7 +232,9 @@ export default function EjectScreen() {
       <ScrollView contentContainerStyle={styles.scroll}>
         <View style={styles.alertBanner}>
           <Text style={styles.alertTitle}>
-            {isDrill ? '[DRILL — SIMULATED] RED ALERT' : `${initialStatus.toUpperCase()} THREAT ACTIVE`}
+            {isAnySim
+              ? `${simLabel} ${initialStatus.toUpperCase()} ALERT`
+              : `${initialStatus.toUpperCase()} THREAT ACTIVE`}
           </Text>
           <Text style={styles.alertSub}>
             {params.symbol || ellipsify(mint, 6)} • 100% Full-Position Emergency Eject

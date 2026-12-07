@@ -7,6 +7,7 @@ export const EXIT0_SESSION_KEY = 'exit0:session:v1'
 
 export type SafeHarborTarget = 'Usdc' | 'Usdy' | 'Gldx' | 'Xaut0'
 export type ShieldStatus = 'Green' | 'Amber' | 'Red' | 'Ejecting' | 'Ejected'
+export type PortfolioMode = 'live' | 'synthetic' | 'shadow'
 
 export interface Exit0Session {
   readonly token: string
@@ -51,10 +52,14 @@ export interface PositionShieldItem {
   readonly reasons: ReadonlyArray<string>
   readonly token2022Flags: ReadonlyArray<string>
   readonly isDrill: boolean
+  readonly isSimulated?: boolean
+  readonly simMode?: 'synthetic' | 'shadow'
 }
 
 export interface WalletPositionsResponse {
   readonly wallet: string
+  readonly portfolioMode?: PortfolioMode
+  readonly shadowWallet?: string | null
   readonly seekerVerified: boolean
   readonly watchCap: number
   readonly summary: WalletShieldSummary
@@ -135,6 +140,7 @@ export interface EjectPrepareResponse {
   readonly lastValidBlockHeight: number
   readonly simulation: { readonly ok: boolean; readonly err: unknown; readonly unitsConsumed: number }
   readonly isDrillSim: boolean
+  readonly simBadge?: string
   readonly preview: {
     readonly inAmount: string
     readonly outAmount: string
@@ -309,6 +315,7 @@ export async function fetchEjectQuote(
     target: SafeHarborTarget
     slippageBps: number
     isDrill?: boolean
+    isSimulated?: boolean
     drillMode?: 'simulate' | 'mainnet'
   },
 ) {
@@ -322,6 +329,7 @@ export async function prepareEject(
     target: SafeHarborTarget
     slippageBps: number
     isDrill?: boolean
+    isSimulated?: boolean
     drillMode?: 'simulate' | 'mainnet'
   },
 ) {
@@ -335,9 +343,41 @@ export async function submitEjectOutcome(
     signature?: string
     outcome?: 'cancelled' | 'request-declined' | 'session-closed' | 'drill-simulated'
     isDrill?: boolean
+    isSimulated?: boolean
   },
 ) {
   return apiJson<EjectSubmitResponse>('/v1/eject/submit', { method: 'POST', body: JSON.stringify(body) }, token)
+}
+
+export async function setPortfolioMode(
+  token: string,
+  body: {
+    mode: PortfolioMode
+    shadowWallet?: string
+  },
+) {
+  return apiJson<{
+    ok: boolean
+    mode: PortfolioMode
+    shadowWallet: string | null
+    watchedCount: number
+    summary: WalletShieldSummary
+  }>('/v1/portfolio/mode', { method: 'POST', body: JSON.stringify(body) }, token)
+}
+
+export async function simulatePositionThreat(
+  token: string,
+  body: {
+    mint: string
+    severity?: 'Amber' | 'Red'
+  },
+) {
+  return apiJson<{
+    ok: boolean
+    mint: string
+    status: ShieldStatus
+    summary: WalletShieldSummary
+  }>('/v1/portfolio/simulate-threat', { method: 'POST', body: JSON.stringify(body) }, token)
 }
 
 export async function triggerFireDrill(token: string, mode: 'simulate' | 'mainnet' = 'simulate') {

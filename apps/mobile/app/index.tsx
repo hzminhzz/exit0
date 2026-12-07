@@ -21,8 +21,11 @@ import {
   loadSavedSession,
   registerWatch,
   resetFireDrill,
+  setPortfolioMode,
+  simulatePositionThreat,
   triggerFireDrill,
   type Exit0Session,
+  type PortfolioMode,
   type PositionShieldItem,
 } from '@/lib/api'
 import { fireLocalThreatNotification } from '@/lib/notifications'
@@ -44,6 +47,8 @@ const STATUS_COLORS: Record<string, { bg: string; text: string; border: string }
   Ejected: { bg: '#1E293B', text: '#94A3B8', border: '#475569' },
 }
 
+const SHADOW_WHALE_PRESET = '5tzFkiKscXHK5ZXCGbXZxdw7gTjjD1mBwuoFbhUvuAi9'
+
 export default function ShieldHomeScreen() {
   const router = useRouter()
   const queryClient = useQueryClient()
@@ -53,6 +58,8 @@ export default function ShieldHomeScreen() {
   const [busyMessage, setBusyMessage] = useState<string | null>(null)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
   const [scanInput, setScanInput] = useState('')
+  const [showShadowForm, setShowShadowForm] = useState(false)
+  const [shadowInput, setShadowInput] = useState('')
   const seenAlertsRef = useRef<Map<string, number>>(new Map())
 
   useEffect(() => {
@@ -196,6 +203,47 @@ export default function ShieldHomeScreen() {
     })
   }
 
+  async function handleSwitchMode(mode: PortfolioMode, shadowWallet?: string) {
+    if (!session) return
+    setErrorMsg(null)
+    if (mode === 'shadow' && !shadowWallet) {
+      setShowShadowForm(true)
+      return
+    }
+    setBusyMessage(
+      mode === 'synthetic'
+        ? 'Loading live-priced Synthetic Demo Portfolio...'
+        : mode === 'shadow'
+          ? 'Mirroring live Shadow Wallet via CoinGecko & Helius...'
+          : 'Switching to Live Wallet ($0.10+ holdings)...',
+    )
+    try {
+      const res = await setPortfolioMode(session.token, { mode, shadowWallet })
+      await syncAndroidWidget(res.summary)
+      setShowShadowForm(false)
+      await queryClient.invalidateQueries({ queryKey: ['wallet-positions', session.wallet] })
+    } catch (err) {
+      setErrorMsg(formatError(err))
+    } finally {
+      setBusyMessage(null)
+    }
+  }
+
+  async function handleSimulateThreat(pos: PositionShieldItem) {
+    if (!session) return
+    setErrorMsg(null)
+    setBusyMessage(`Escalating ${pos.symbol} to simulated RED alert...`)
+    try {
+      const res = await simulatePositionThreat(session.token, { mint: pos.mint, severity: 'Red' })
+      await syncAndroidWidget(res.summary)
+      await queryClient.invalidateQueries({ queryKey: ['wallet-positions', session.wallet] })
+    } catch (err) {
+      setErrorMsg(formatError(err))
+    } finally {
+      setBusyMessage(null)
+    }
+  }
+
   function handlePositionPress(pos: PositionShieldItem) {
     if (pos.status === 'Red' || pos.status === 'Amber' || pos.status === 'Ejecting') {
       router.push({
@@ -203,6 +251,8 @@ export default function ShieldHomeScreen() {
         params: {
           mint: pos.mint,
           drill: pos.isDrill ? '1' : '0',
+          sim: pos.isSimulated && !pos.isDrill ? '1' : '0',
+          mode: pos.simMode ?? '',
           status: pos.status,
           symbol: pos.symbol,
         },
@@ -216,6 +266,8 @@ export default function ShieldHomeScreen() {
   }
 
   const summary = positionsQuery.data?.summary
+  const activeMode: PortfolioMode = positionsQuery.data?.portfolioMode ?? 'live'
+  const shadowAddr = positionsQuery.data?.shadowWallet ?? null
   const heroPalette = STATUS_COLORS[summary?.status ?? 'GREEN'] ?? STATUS_COLORS.GREEN
   const hasActiveDrill = Boolean(positionsQuery.data?.positions.some((p) => p.isDrill))
 
@@ -310,26 +362,121 @@ export default function ShieldHomeScreen() {
               </View>
             </View>
 
-            <View style={styles.actionRow}>
+            <View style={styles.modeRow}>
               <Pressable
-                testID="run-fire-drill-btn"
-                style={styles.drillBtn}
-                onPress={handleFireDrill}
+                testID="mode-live-btn"
+                style={[styles.modePill, activeMode === 'live' && styles.modePillActive]}
+                onPress={() => handleSwitchMode('live')}
                 disabled={Boolean(busyMessage)}
               >
-                <Text style={styles.drillBtnText}>RUN FIRE DRILL</Text>
+                <Text style={[styles.modePillText, activeMode === 'live' && styles.modePillTextActive]}>
+                  LIVE ($0.10+)
+                </Text>
               </Pressable>
-              {hasActiveDrill ? (
+              <Pressable
+                testID="mode-synthetic-btn"
+                style={[styles.modePill, activeMode === 'synthetic' && styles.modePillActiveSim]}
+                onPress={() => handleSwitchMode('synthetic')}
+                disabled={Boolean(busyMessage)}
+              >
+                <Text style={[styles.modePillText, activeMode === 'synthetic' && styles.modePillTextActive]}>
+                  SYNTHETIC
+                </Text>
+              </Pressable>
+              <Pressable
+                testID="mode-shadow-btn"
+                style={[styles.modePill, (activeMode === 'shadow' || showShadowForm) && styles.modePillActiveSim]}
+                onPress={() => setShowShadowForm((prev) => !prev)}
+                disabled={Boolean(busyMessage)}
+              >
+                <Text
+                  style={[
+                    styles.modePillText,
+                    (activeMode === 'shadow' || showShadowForm) && styles.modePillTextActive,
+                  ]}
+                >
+                  SHADOW
+                </Text>
+              </Pressable>
+            </View>
+
+            {activeMode === 'synthetic' ? (
+              <View style={styles.simBanner}>
+                <Text style={styles.simBannerText}>
+                  [SYNTHETIC PORTFOLIO] Live CoinGecko prices &amp; Jupiter v1 quotes • Simulated eject (0 SOL spent)
+                </Text>
+              </View>
+            ) : activeMode === 'shadow' && shadowAddr ? (
+              <View style={styles.simBanner}>
+                <Text style={styles.simBannerText}>
+                  [SHADOW WATCH] Mirroring {ellipsify(shadowAddr, 6)} • Read-only simulated eject
+                </Text>
+              </View>
+            ) : null}
+
+            {showShadowForm ? (
+              <View style={styles.card}>
+                <Text style={styles.cardTitle}>Shadow Watch Any Solana Wallet</Text>
+                <Text style={styles.cardBody}>
+                  Mirror live CoinGecko holdings, 24h PnL, Token-2022 audits, and simulated Slide-to-Eject for any
+                  public Solana address.
+                </Text>
+                <TextInput
+                  testID="shadow-wallet-input"
+                  style={styles.input}
+                  placeholder="Paste Solana wallet address..."
+                  placeholderTextColor="#64748B"
+                  value={shadowInput}
+                  onChangeText={setShadowInput}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                />
+                <View style={styles.actionRow}>
+                  <Pressable
+                    testID="shadow-load-btn"
+                    style={[styles.primaryBtn, { flex: 1 }]}
+                    onPress={() => handleSwitchMode('shadow', shadowInput.trim())}
+                    disabled={Boolean(busyMessage) || !shadowInput.trim()}
+                  >
+                    <Text style={styles.primaryBtnText}>LOAD SHADOW</Text>
+                  </Pressable>
+                  <Pressable
+                    testID="shadow-preset-btn"
+                    style={styles.secondaryBtnInline}
+                    onPress={() => {
+                      setShadowInput(SHADOW_WHALE_PRESET)
+                      void handleSwitchMode('shadow', SHADOW_WHALE_PRESET)
+                    }}
+                    disabled={Boolean(busyMessage)}
+                  >
+                    <Text style={styles.secondaryBtnText}>Load Active Whale</Text>
+                  </Pressable>
+                </View>
+              </View>
+            ) : null}
+
+            {activeMode === 'live' ? (
+              <View style={styles.actionRow}>
                 <Pressable
-                  testID="reset-fire-drill-btn"
-                  style={styles.ghostBtnInline}
-                  onPress={handleResetDrill}
+                  testID="run-fire-drill-btn"
+                  style={styles.drillBtn}
+                  onPress={handleFireDrill}
                   disabled={Boolean(busyMessage)}
                 >
-                  <Text style={styles.ghostBtnText}>Reset Drill</Text>
+                  <Text style={styles.drillBtnText}>RUN FIRE DRILL</Text>
                 </Pressable>
-              ) : null}
-            </View>
+                {hasActiveDrill ? (
+                  <Pressable
+                    testID="reset-fire-drill-btn"
+                    style={styles.ghostBtnInline}
+                    onPress={handleResetDrill}
+                    disabled={Boolean(busyMessage)}
+                  >
+                    <Text style={styles.ghostBtnText}>Reset Drill</Text>
+                  </Pressable>
+                ) : null}
+              </View>
+            ) : null}
 
             <View style={styles.sectionHeader}>
               <Text style={styles.sectionTitle}>Position Shields</Text>
@@ -341,8 +488,8 @@ export default function ShieldHomeScreen() {
             ) : (positionsQuery.data?.positions.length ?? 0) === 0 ? (
               <View style={styles.card}>
                 <Text style={styles.cardBody}>
-                  No risky long-tail holdings &gt;= $1 detected. Blue-chips (SOL, USDC, PYUSD, LSTs) are allowlisted.
-                  Tap RUN FIRE DRILL to test the full RED emergency Slide-to-Eject flow.
+                  No risky long-tail holdings &gt;= $0.10 detected. Blue-chips (SOL, USDC, PYUSD, LSTs) are allowlisted.
+                  Switch to SYNTHETIC or SHADOW above, or tap RUN FIRE DRILL to test Slide-to-Eject with zero spend.
                 </Text>
               </View>
             ) : (
@@ -350,13 +497,21 @@ export default function ShieldHomeScreen() {
                 const pal = STATUS_COLORS[pos.status] ?? STATUS_COLORS.Green
                 return (
                   <Pressable
-                    key={`${pos.isDrill ? 'drill' : 'real'}:${pos.mint}:${pos.epoch}`}
+                    key={`${pos.isDrill ? 'drill' : (pos.simMode ?? 'real')}:${pos.mint}:${pos.epoch}`}
                     style={[styles.posCard, { borderColor: pal.border }]}
                     onPress={() => handlePositionPress(pos)}
                   >
                     <View style={styles.posRow}>
                       <View style={{ flex: 1 }}>
-                        <Text style={styles.posSymbol}>{pos.isDrill ? `[DRILL] ${pos.symbol}` : pos.symbol}</Text>
+                        <Text style={styles.posSymbol}>
+                          {pos.isDrill
+                            ? `[DRILL] ${pos.symbol}`
+                            : pos.simMode === 'synthetic'
+                              ? `[SYNTH] ${pos.symbol}`
+                              : pos.simMode === 'shadow'
+                                ? `[SHADOW] ${pos.symbol}`
+                                : pos.symbol}
+                        </Text>
                         <Text style={styles.posSub}>
                           ${pos.valueUsd.toFixed(2)} • Epoch {pos.epoch}
                         </Text>
@@ -368,6 +523,14 @@ export default function ShieldHomeScreen() {
                     {pos.reasons[0] ? <Text style={styles.posReason}>{pos.reasons[0]}</Text> : null}
                     {pos.status === 'Red' || pos.status === 'Amber' ? (
                       <Text style={styles.posCta}>Tap to Emergency Slide-to-Eject →</Text>
+                    ) : pos.isSimulated && !pos.isDrill && pos.status === 'Green' ? (
+                      <Pressable
+                        style={styles.simTriggerBtn}
+                        onPress={() => handleSimulateThreat(pos)}
+                        disabled={Boolean(busyMessage)}
+                      >
+                        <Text style={styles.simTriggerBtnText}>Simulate RED Alert →</Text>
+                      </Pressable>
                     ) : null}
                   </Pressable>
                 )
@@ -545,6 +708,46 @@ const styles = StyleSheet.create({
   },
   harborSymbol: { color: '#34D399', fontSize: 13, fontWeight: '700' },
   harborVal: { color: '#E2E8F0', fontSize: 13, fontWeight: '600' },
+  modeRow: { flexDirection: 'row', gap: 8 },
+  modePill: {
+    flex: 1,
+    paddingVertical: 9,
+    borderRadius: 10,
+    backgroundColor: '#111827',
+    borderWidth: 1,
+    borderColor: '#1F2937',
+    alignItems: 'center',
+  },
+  modePillActive: { backgroundColor: '#064E3B', borderColor: '#10B981' },
+  modePillActiveSim: { backgroundColor: '#4C1D95', borderColor: '#A855F7' },
+  modePillText: { color: '#94A3B8', fontSize: 11, fontWeight: '800' },
+  modePillTextActive: { color: '#F8FAFC' },
+  simBanner: {
+    backgroundColor: '#2E1065',
+    borderColor: '#7E22CE',
+    borderWidth: 1,
+    borderRadius: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+  },
+  simBannerText: { color: '#E9D5FF', fontSize: 12, fontWeight: '700' },
+  secondaryBtnInline: {
+    backgroundColor: '#1E293B',
+    borderColor: '#334155',
+    borderWidth: 1,
+    paddingHorizontal: 12,
+    justifyContent: 'center',
+    borderRadius: 12,
+  },
+  simTriggerBtn: {
+    marginTop: 4,
+    alignSelf: 'flex-start',
+    backgroundColor: '#7F1D1D',
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 8,
+  },
+  simTriggerBtnText: { color: '#FECACA', fontSize: 11, fontWeight: '800' },
   input: {
     backgroundColor: '#090D16',
     borderColor: '#334155',

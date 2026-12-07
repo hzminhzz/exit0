@@ -68,10 +68,98 @@ export interface WorkerEnv {
 const DRILL_DEFAULT_MINT = "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263";
 const DRILL_SIM_INPUT_MINT = SAFE_HARBOR_MINTS.Usdc;
 const DRILL_SIM_AMOUNT_RAW = "1000000";
+const MIN_WATCH_USD = 0.1;
 const MAX_GLOBAL_WS_MINTS = 10;
 const FOREGROUND_IDLE_MS = 300_000;
 const TRIAGE_WS_TTL_MS = 900_000;
 const QUOTE_LOCK_TTL_SECS = 120;
+
+export type PortfolioMode = "live" | "synthetic" | "shadow";
+
+const SAFE_HARBOR_META: Record<
+  Exclude<SafeHarbor, "NoTarget">,
+  { readonly symbol: string; readonly name: string; readonly decimals: number }
+> = {
+  Usdc: { symbol: "USDC", name: "USD Coin", decimals: 6 },
+  Usdy: { symbol: "USDY", name: "Ondo US Dollar Yield", decimals: 6 },
+  Gldx: { symbol: "GLDx", name: "Gold xStock", decimals: 8 },
+  Xaut0: { symbol: "XAUT0", name: "Tether Gold", decimals: 6 },
+};
+
+const SYNTHETIC_BASKET: ReadonlyArray<{
+  readonly mint: string;
+  readonly priceLookupMint: string;
+  readonly symbol: string;
+  readonly name: string;
+  readonly decimals: number;
+  readonly balanceUi: number;
+  readonly balanceRaw: string;
+  readonly fallbackPriceUsd: number;
+  readonly isExempt: boolean;
+  readonly initialStatus?: "Green" | "Amber" | "Red";
+  readonly initialReason?: string;
+}> = [
+  {
+    mint: "11111111111111111111111111111111",
+    priceLookupMint: "So11111111111111111111111111111111111111112",
+    symbol: "SOL",
+    name: "Solana",
+    decimals: 9,
+    balanceUi: 5.0,
+    balanceRaw: "5000000000",
+    fallbackPriceUsd: 61,
+    isExempt: true,
+  },
+  {
+    mint: SAFE_HARBOR_MINTS.Usdc,
+    priceLookupMint: SAFE_HARBOR_MINTS.Usdc,
+    symbol: "USDC",
+    name: "USD Coin",
+    decimals: 6,
+    balanceUi: 450.0,
+    balanceRaw: "450000000",
+    fallbackPriceUsd: 1,
+    isExempt: true,
+  },
+  {
+    mint: "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263",
+    priceLookupMint: "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263",
+    symbol: "BONK",
+    name: "Bonk",
+    decimals: 5,
+    balanceUi: 12_000_000,
+    balanceRaw: "1200000000000",
+    fallbackPriceUsd: 0.000002,
+    isExempt: false,
+    initialStatus: "Green",
+  },
+  {
+    mint: "EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm",
+    priceLookupMint: "EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm",
+    symbol: "WIF",
+    name: "dogwifhat",
+    decimals: 6,
+    balanceUi: 45,
+    balanceRaw: "45000000",
+    fallbackPriceUsd: 0.125,
+    isExempt: false,
+    initialStatus: "Amber",
+    initialReason: "[SYNTHETIC] Simulated -24% 15m drawdown — test 5% Amber Slide-to-Eject",
+  },
+  {
+    mint: "7GCihgDB8fe6KNjn2MYtkzZcRjQy3t9GHdC8uHYmW2hr",
+    priceLookupMint: "7GCihgDB8fe6KNjn2MYtkzZcRjQy3t9GHdC8uHYmW2hr",
+    symbol: "POPCAT",
+    name: "Popcat",
+    decimals: 9,
+    balanceUi: 320,
+    balanceRaw: "320000000000",
+    fallbackPriceUsd: 0.024,
+    isExempt: false,
+    initialStatus: "Red",
+    initialReason: "[SYNTHETIC] Simulated 48% primary LP drain — test 15% Red Slide-to-Eject",
+  },
+];
 
 const DO_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS siws_nonces (
@@ -217,8 +305,45 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
     super(ctx, env);
     ctx.blockConcurrencyWhile(async () => {
       this.ctx.storage.sql.exec(DO_SCHEMA_SQL);
+      const cols = this.ctx.storage.sql
+        .exec<{ name: string }>("PRAGMA table_info(watched_wallets)")
+        .toArray()
+        .map((c) => c.name);
+      if (!cols.includes("portfolio_mode")) {
+        this.ctx.storage.sql.exec(
+          "ALTER TABLE watched_wallets ADD COLUMN portfolio_mode TEXT NOT NULL DEFAULT 'live'",
+        );
+      }
+      if (!cols.includes("shadow_wallet")) {
+        this.ctx.storage.sql.exec("ALTER TABLE watched_wallets ADD COLUMN shadow_wallet TEXT");
+      }
       await this.initRegistry();
     });
+  }
+
+  private getWalletMode(wallet: string): {
+    readonly portfolioMode: PortfolioMode;
+    readonly shadowWallet: string | null;
+  } {
+    const row = this.ctx.storage.sql
+      .exec<{ portfolio_mode: string | null; shadow_wallet: string | null }>(
+        "SELECT portfolio_mode, shadow_wallet FROM watched_wallets WHERE wallet = ?",
+        wallet,
+      )
+      .toArray()[0];
+    const raw = row?.portfolio_mode;
+    const portfolioMode: PortfolioMode =
+      raw === "synthetic" || raw === "shadow" ? raw : "live";
+    return { portfolioMode, shadowWallet: row?.shadow_wallet ?? null };
+  }
+
+  private async clearSimulatedPortfolio(wallet: string): Promise<void> {
+    const simKey = `sim:${wallet}`;
+    this.ctx.storage.sql.exec("DELETE FROM wallet_holdings WHERE wallet = ?", simKey);
+    this.ctx.storage.sql.exec("DELETE FROM shield_positions WHERE wallet = ?", simKey);
+    this.ctx.storage.sql.exec("DELETE FROM eject_inflight WHERE wallet = ?", simKey);
+    this.registryService = null;
+    await this.initRegistry();
   }
 
   private get creditCap(): number {
@@ -533,9 +658,14 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
     readonly attribution: string;
     readonly disclaimer: string;
   }> {
+    const { portfolioMode } = this.getWalletMode(wallet);
+    const isSim = portfolioMode !== "live";
+    const activeKey = isSim ? `sim:${wallet}` : wallet;
+    const simTag = portfolioMode === "synthetic" ? "[SYNTH]" : portfolioMode === "shadow" ? "[SHADOW]" : "";
+
     const registry = await this.initRegistry();
-    const realPositions = await Effect.runPromise(registry.listForWallet(wallet));
-    const drillPositions = await Effect.runPromise(registry.listForWallet(`drill:${wallet}`));
+    const realPositions = await Effect.runPromise(registry.listForWallet(activeKey));
+    const drillPositions = isSim ? [] : await Effect.runPromise(registry.listForWallet(`drill:${wallet}`));
     const activeDrill = drillPositions.find((p) => p.shield.status !== "Ejected");
     const combined = activeDrill ? [...realPositions, activeDrill] : realPositions;
 
@@ -545,7 +675,7 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
         symbol: string;
         value_usd: number;
         price_change_24h: number;
-      }>("SELECT mint, symbol, value_usd, price_change_24h FROM wallet_holdings WHERE wallet = ?", wallet)
+      }>("SELECT mint, symbol, value_usd, price_change_24h FROM wallet_holdings WHERE wallet = ?", activeKey)
       .toArray();
     const holdingMap = new Map(holdings.map((h) => [h.mint, h]));
 
@@ -561,9 +691,11 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
 
     let worstStatus: Shield["status"] = "Green";
     let worstRank = 0;
-    let riskiestSymbol = "SOL";
+    let riskiestSymbol = isSim ? `${simTag} Portfolio` : "SOL";
     let riskiestMint: string | null = null;
-    let riskiestDetail = "Monitoring active";
+    let riskiestDetail = isSim
+      ? `${portfolioMode === "synthetic" ? "Synthetic demo" : "Shadow mirror"} — live CoinGecko prices`
+      : "Monitoring active";
 
     for (const pos of combined) {
       const rank = STATUS_RANK[pos.shield.status] ?? 0;
@@ -578,12 +710,22 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
             pos.mint,
           )
           .toArray()[0];
-        riskiestSymbol = isDrillPos ? `[DRILL] ${tel?.symbol ?? h?.symbol ?? "BONK"}` : (h?.symbol ?? tel?.symbol ?? pos.mint.slice(0, 6));
+        const baseSym = h?.symbol ?? tel?.symbol ?? pos.mint.slice(0, 6);
+        riskiestSymbol = isDrillPos
+          ? `[DRILL] ${tel?.symbol ?? h?.symbol ?? "BONK"}`
+          : isSim
+            ? `${simTag} ${baseSym}`
+            : baseSym;
         riskiestMint = pos.mint;
         const reasons = tel ? (JSON.parse(tel.reasons_json) as string[]) : [];
         riskiestDetail = isDrillPos
           ? "Simulated Fire Drill — tap to Slide-to-Eject"
-          : (reasons[0] ?? (pos.shield.lastTrigger !== "NoTrigger" ? `Trigger: ${pos.shield.lastTrigger}` : "Monitoring active"));
+          : (reasons[0] ??
+            (pos.shield.lastTrigger !== "NoTrigger"
+              ? `Trigger: ${pos.shield.lastTrigger}`
+              : isSim
+                ? `${portfolioMode === "synthetic" ? "Synthetic demo" : "Shadow mirror"} — monitoring active`
+                : "Monitoring active"));
       }
     }
 
@@ -721,7 +863,7 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
               .pipe(Effect.option),
           );
           if (next._tag === "Some") this.persistPosition(next.value);
-        } else if (nextCleanTicks >= 3 && !evalRes.persistentRed) {
+        } else if (nextCleanTicks >= 3 && !evalRes.persistentRed && !wallet.startsWith("sim:")) {
           const next = await Effect.runPromise(
             registry
               .send(wallet, mint, { type: "recover", now: nowSec }, monitor)
@@ -1164,7 +1306,7 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
         ]);
 
         const nonExempt = balances.holdings
-          .filter((h) => !EXEMPT_BLUECHIP_MINTS.has(h.mint) && h.valueUsd >= 1)
+          .filter((h) => !EXEMPT_BLUECHIP_MINTS.has(h.mint) && h.valueUsd >= MIN_WATCH_USD)
           .sort((a, b) => b.valueUsd - a.valueUsd)
           .slice(0, auth.watchCap);
 
@@ -1359,6 +1501,10 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
           wallet,
         );
 
+        const { portfolioMode, shadowWallet } = this.getWalletMode(wallet);
+        const isSimMode = portfolioMode !== "live";
+        const activeKey = isSimMode ? `sim:${wallet}` : wallet;
+
         const registry = await this.initRegistry();
         const holdings = this.ctx.storage.sql
           .exec<{
@@ -1371,7 +1517,7 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
             value_usd: number;
             price_change_24h: number;
             is_exempt: number;
-          }>("SELECT * FROM wallet_holdings WHERE wallet = ? ORDER BY value_usd DESC", wallet)
+          }>("SELECT * FROM wallet_holdings WHERE wallet = ? ORDER BY value_usd DESC", activeKey)
           .toArray();
 
         const nonExemptHoldings = holdings.filter((h) => h.is_exempt === 0);
@@ -1382,7 +1528,7 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
         const positions = [];
 
         for (const h of nonExemptHoldings) {
-          const snap = await Effect.runPromise(registry.get(wallet, h.mint));
+          const snap = await Effect.runPromise(registry.get(activeKey, h.mint));
           const tel = this.ctx.storage.sql
             .exec<{
               pool_address: string | null;
@@ -1392,11 +1538,13 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
             }>("SELECT pool_address, reserve_usd, reasons_json, mint_audit_json FROM token_telemetry WHERE mint = ?", h.mint)
             .toArray()[0];
 
-          wsMints.push(h.mint);
-          if (tel?.pool_address) wsPools.push(tel.pool_address);
+          if (snap.shield.status !== "Ejected") {
+            wsMints.push(h.mint);
+            if (tel?.pool_address) wsPools.push(tel.pool_address);
+          }
 
           positions.push({
-            wallet,
+            wallet: activeKey,
             mint: h.mint,
             symbol: h.symbol,
             name: h.name,
@@ -1418,10 +1566,12 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
               ? (JSON.parse(tel.mint_audit_json) as MintSecurityAudit).flags
               : [],
             isDrill: false,
+            isSimulated: isSimMode,
+            simMode: isSimMode ? portfolioMode : undefined,
           });
         }
 
-        const drillList = await Effect.runPromise(registry.listForWallet(`drill:${wallet}`));
+        const drillList = isSimMode ? [] : await Effect.runPromise(registry.listForWallet(`drill:${wallet}`));
         for (const d of drillList) {
           positions.unshift({
             wallet: d.wallet,
@@ -1444,6 +1594,8 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
             reasons: ["[DRILL] Simulated 48% primary LP drain — tap Slide-to-Eject"],
             token2022Flags: ["SimulatedLpDrain"],
             isDrill: true,
+            isSimulated: true,
+            simMode: undefined,
           });
         }
 
@@ -1456,6 +1608,8 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
 
         return jsonRes({
           wallet,
+          portfolioMode,
+          shadowWallet,
           seekerVerified: auth.seekerVerified,
           watchCap: auth.watchCap,
           summary,
@@ -1463,6 +1617,399 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
           safeHarbors,
           attribution: ATTRIBUTION,
           disclaimer: RISK_DISCLAIMER,
+        });
+      }
+
+      if (method === "POST" && path === "/v1/portfolio/mode") {
+        const auth = await this.requireAuth(request);
+        if (auth instanceof Response) return auth;
+        const body = (await request.json().catch(() => null)) as {
+          mode?: PortfolioMode;
+          shadowWallet?: string;
+        } | null;
+        const mode = body?.mode;
+        if (mode !== "live" && mode !== "synthetic" && mode !== "shadow") {
+          return jsonRes({ error: "Invalid mode (expected live, synthetic, or shadow)" }, 400);
+        }
+        const apiKey = this.env.COINGECKO_API_KEY;
+        if (!apiKey) return jsonRes({ error: "Server missing COINGECKO_API_KEY" }, 503);
+
+        const nowSec = Math.floor(Date.now() / 1000);
+        const nowMs = Date.now();
+
+        if (mode === "live") {
+          await this.clearSimulatedPortfolio(auth.wallet);
+          this.ctx.storage.sql.exec(
+            `INSERT INTO watched_wallets (wallet, portfolio_mode, shadow_wallet, active_foreground_until, updated_at)
+             VALUES (?, 'live', NULL, ?, ?)
+             ON CONFLICT(wallet) DO UPDATE SET
+               portfolio_mode = 'live',
+               shadow_wallet = NULL,
+               active_foreground_until = excluded.active_foreground_until,
+               updated_at = excluded.updated_at`,
+            auth.wallet,
+            nowMs + FOREGROUND_IDLE_MS,
+            nowSec,
+          );
+          const balances = await fetchWalletBalances(apiKey, this.ctx.storage.sql, this.creditCap, auth.wallet, MIN_WATCH_USD);
+          const nonExempt = balances.holdings
+            .filter((h) => !EXEMPT_BLUECHIP_MINTS.has(h.mint) && h.valueUsd >= MIN_WATCH_USD)
+            .sort((a, b) => b.valueUsd - a.valueUsd)
+            .slice(0, auth.watchCap);
+          this.ctx.storage.sql.exec("DELETE FROM wallet_holdings WHERE wallet = ?", auth.wallet);
+          for (const h of [
+            ...balances.holdings.filter((b) => EXEMPT_BLUECHIP_MINTS.has(b.mint)),
+            ...nonExempt,
+          ]) {
+            this.ctx.storage.sql.exec(
+              `INSERT INTO wallet_holdings (wallet, mint, symbol, name, decimals, balance_raw, balance_ui, value_usd, price_change_24h, is_exempt, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+              auth.wallet,
+              h.mint,
+              h.symbol,
+              h.name,
+              h.decimals,
+              h.balanceRaw,
+              h.balanceUi,
+              h.valueUsd,
+              h.priceChange24h,
+              EXEMPT_BLUECHIP_MINTS.has(h.mint) ? 1 : 0,
+              nowSec,
+            );
+          }
+          const summary = await this.rebuildWalletSummary(auth.wallet);
+          return jsonRes({
+            ok: true,
+            mode: "live",
+            shadowWallet: null,
+            watchedCount: nonExempt.length,
+            summary,
+            attribution: ATTRIBUTION,
+            disclaimer: RISK_DISCLAIMER,
+          });
+        }
+
+        if (mode === "synthetic") {
+          await this.clearSimulatedPortfolio(auth.wallet);
+          const simKey = `sim:${auth.wallet}`;
+          const lookupMints = SYNTHETIC_BASKET.map((b) => b.priceLookupMint);
+          const nonExemptMints = SYNTHETIC_BASKET.filter((b) => !b.isExempt).map((b) => b.mint);
+          const [priceMap, multiMap, auditMap] = await Promise.all([
+            fetchSimpleTokenPrices(apiKey, this.ctx.storage.sql, this.creditCap, lookupMints).catch(() => new Map()),
+            fetchTokensMulti(apiKey, this.ctx.storage.sql, this.creditCap, nonExemptMints).catch(() => new Map()),
+            inspectMintsBatch(this.rpcUrl, nonExemptMints).catch(() => new Map()),
+          ]);
+
+          const registry = await this.initRegistry();
+          const monitor = authenticateMonitor();
+
+          for (const item of SYNTHETIC_BASKET) {
+            const p = priceMap.get(item.priceLookupMint);
+            const m = multiMap.get(item.mint);
+            const livePrice = m?.priceUsd || p?.priceUsd || item.fallbackPriceUsd;
+            const valueUsd = Number((item.balanceUi * livePrice).toFixed(2));
+            const change24h = m?.priceChangeH24 ?? p?.h24PriceChangePct ?? 0;
+
+            this.ctx.storage.sql.exec(
+              `INSERT INTO wallet_holdings (wallet, mint, symbol, name, decimals, balance_raw, balance_ui, value_usd, price_change_24h, is_exempt, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+              simKey,
+              item.mint,
+              item.symbol,
+              item.name,
+              item.decimals,
+              item.balanceRaw,
+              item.balanceUi,
+              valueUsd,
+              change24h,
+              item.isExempt ? 1 : 0,
+              nowSec,
+            );
+
+            if (!item.isExempt) {
+              const audit = auditMap.get(item.mint) ?? null;
+              const reasons = item.initialReason ? [item.initialReason] : [];
+              this.ctx.storage.sql.exec(
+                `INSERT INTO token_telemetry
+                  (mint, symbol, name, decimals, image_url, coingecko_coin_id, pool_address,
+                   price_usd, peak_price_15m, reserve_usd, peak_reserve_15m, total_reserve_usd,
+                   peak_total_reserve_15m, price_change_24h, mint_audit_json, snapshot_hash,
+                   clean_ticks, reasons_json, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+                 ON CONFLICT(mint) DO UPDATE SET
+                   symbol = excluded.symbol,
+                   name = excluded.name,
+                   pool_address = COALESCE(excluded.pool_address, token_telemetry.pool_address),
+                   price_usd = excluded.price_usd,
+                   reserve_usd = excluded.reserve_usd,
+                   total_reserve_usd = excluded.total_reserve_usd,
+                   price_change_24h = excluded.price_change_24h,
+                   mint_audit_json = COALESCE(excluded.mint_audit_json, token_telemetry.mint_audit_json),
+                   reasons_json = excluded.reasons_json,
+                   updated_at = excluded.updated_at`,
+                item.mint,
+                m?.symbol ?? item.symbol,
+                m?.name ?? item.name,
+                item.decimals,
+                m?.imageUrl ?? null,
+                m?.coingeckoCoinId ?? null,
+                m?.topPoolAddress ?? null,
+                livePrice,
+                livePrice,
+                m?.primaryPoolReserveUsd ?? p?.totalReserveUsd ?? 100_000,
+                m?.primaryPoolReserveUsd ?? p?.totalReserveUsd ?? 100_000,
+                m?.totalReserveUsd ?? p?.totalReserveUsd ?? 100_000,
+                m?.totalReserveUsd ?? p?.totalReserveUsd ?? 100_000,
+                change24h,
+                audit ? JSON.stringify(audit) : null,
+                audit?.snapshotHash ?? null,
+                JSON.stringify(reasons),
+                nowSec,
+              );
+
+              let snap = await Effect.runPromise(registry.get(simKey, item.mint));
+              if (item.initialStatus === "Red") {
+                const res = await Effect.runPromise(
+                  registry
+                    .send(simKey, item.mint, { type: "escalateRed", trigger: "LpDrain", now: nowSec }, monitor)
+                    .pipe(Effect.option),
+                );
+                if (res._tag === "Some") snap = res.value;
+              } else if (item.initialStatus === "Amber") {
+                const res = await Effect.runPromise(
+                  registry
+                    .send(simKey, item.mint, { type: "warn", trigger: "Drawdown", now: nowSec }, monitor)
+                    .pipe(Effect.option),
+                );
+                if (res._tag === "Some") snap = res.value;
+              }
+              this.persistPosition(snap);
+            }
+          }
+
+          this.ctx.storage.sql.exec(
+            `INSERT INTO watched_wallets (wallet, portfolio_mode, shadow_wallet, active_foreground_until, updated_at)
+             VALUES (?, 'synthetic', NULL, ?, ?)
+             ON CONFLICT(wallet) DO UPDATE SET
+               portfolio_mode = 'synthetic',
+               shadow_wallet = NULL,
+               active_foreground_until = excluded.active_foreground_until,
+               updated_at = excluded.updated_at`,
+            auth.wallet,
+            nowMs + FOREGROUND_IDLE_MS,
+            nowSec,
+          );
+          const summary = await this.rebuildWalletSummary(auth.wallet);
+          return jsonRes({
+            ok: true,
+            mode: "synthetic",
+            shadowWallet: null,
+            watchedCount: nonExemptMints.length,
+            summary,
+            attribution: ATTRIBUTION,
+            disclaimer: RISK_DISCLAIMER,
+          });
+        }
+
+        // mode === "shadow"
+        const shadowWallet = (body?.shadowWallet ?? "").trim();
+        if (!isAddress(shadowWallet)) {
+          return jsonRes({ error: "Provide a valid Solana base58 wallet address to Shadow Watch" }, 400);
+        }
+
+        await this.clearSimulatedPortfolio(auth.wallet);
+        const simKey = `sim:${auth.wallet}`;
+        const balances = await fetchWalletBalances(apiKey, this.ctx.storage.sql, this.creditCap, shadowWallet, MIN_WATCH_USD);
+        const nonExempt = balances.holdings
+          .filter((h) => !EXEMPT_BLUECHIP_MINTS.has(h.mint) && h.valueUsd >= MIN_WATCH_USD)
+          .sort((a, b) => b.valueUsd - a.valueUsd)
+          .slice(0, auth.watchCap);
+
+        const keptHoldings = [
+          ...balances.holdings.filter((h) => EXEMPT_BLUECHIP_MINTS.has(h.mint)),
+          ...nonExempt,
+        ];
+        for (const h of keptHoldings) {
+          this.ctx.storage.sql.exec(
+            `INSERT INTO wallet_holdings (wallet, mint, symbol, name, decimals, balance_raw, balance_ui, value_usd, price_change_24h, is_exempt, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            simKey,
+            h.mint,
+            h.symbol,
+            h.name,
+            h.decimals,
+            h.balanceRaw,
+            h.balanceUi,
+            h.valueUsd,
+            h.priceChange24h,
+            EXEMPT_BLUECHIP_MINTS.has(h.mint) ? 1 : 0,
+            nowSec,
+          );
+        }
+
+        const watchMints = nonExempt.map((h) => h.mint);
+        const registry = await this.initRegistry();
+        const monitor = authenticateMonitor();
+
+        if (watchMints.length > 0) {
+          const [multiMap, auditMap] = await Promise.all([
+            fetchTokensMulti(apiKey, this.ctx.storage.sql, this.creditCap, watchMints).catch(() => new Map()),
+            inspectMintsBatch(this.rpcUrl, watchMints).catch(() => new Map()),
+          ]);
+
+          for (const h of nonExempt) {
+            const multi = multiMap.get(h.mint);
+            const audit = auditMap.get(h.mint) ?? null;
+            const evalRes = evaluateThreat({
+              mint: h.mint,
+              mintAudit: audit,
+              coingeckoCoinId: multi?.coingeckoCoinId ?? null,
+              primaryPoolReserveUsd: multi?.primaryPoolReserveUsd ?? h.reserveInUsd,
+              peakPrimaryReserve15mUsd: multi?.primaryPoolReserveUsd ?? h.reserveInUsd,
+              totalReserveUsd: multi?.totalReserveUsd ?? h.reserveInUsd,
+              peakTotalReserve15mUsd: multi?.totalReserveUsd ?? h.reserveInUsd,
+              priceUsd: multi?.priceUsd ?? h.priceUsd,
+              priceChange24hPct: multi?.priceChangeH24 ?? h.priceChange24h,
+              m5Buys: multi?.m5Buys ?? 0,
+              m5Sells: multi?.m5Sells ?? 0,
+              m5VolumeUsd: multi?.m5VolumeUsd ?? 0,
+            });
+
+            this.ctx.storage.sql.exec(
+              `INSERT INTO token_telemetry
+                (mint, symbol, name, decimals, image_url, coingecko_coin_id, pool_address,
+                 price_usd, peak_price_15m, reserve_usd, peak_reserve_15m, total_reserve_usd,
+                 peak_total_reserve_15m, price_change_24h, mint_audit_json, snapshot_hash,
+                 clean_ticks, reasons_json, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+               ON CONFLICT(mint) DO UPDATE SET
+                 symbol = excluded.symbol,
+                 name = excluded.name,
+                 pool_address = COALESCE(excluded.pool_address, token_telemetry.pool_address),
+                 price_usd = excluded.price_usd,
+                 reserve_usd = excluded.reserve_usd,
+                 total_reserve_usd = excluded.total_reserve_usd,
+                 price_change_24h = excluded.price_change_24h,
+                 mint_audit_json = COALESCE(excluded.mint_audit_json, token_telemetry.mint_audit_json),
+                 reasons_json = excluded.reasons_json,
+                 updated_at = excluded.updated_at`,
+              h.mint,
+              multi?.symbol ?? h.symbol,
+              multi?.name ?? h.name,
+              h.decimals,
+              multi?.imageUrl ?? null,
+              multi?.coingeckoCoinId ?? null,
+              multi?.topPoolAddress ?? null,
+              multi?.priceUsd ?? h.priceUsd,
+              multi?.priceUsd ?? h.priceUsd,
+              multi?.primaryPoolReserveUsd ?? h.reserveInUsd,
+              multi?.primaryPoolReserveUsd ?? h.reserveInUsd,
+              multi?.totalReserveUsd ?? h.reserveInUsd,
+              multi?.totalReserveUsd ?? h.reserveInUsd,
+              multi?.priceChangeH24 ?? h.priceChange24h,
+              audit ? JSON.stringify(audit) : null,
+              audit?.snapshotHash ?? null,
+              JSON.stringify(evalRes.reasons),
+              nowSec,
+            );
+
+            let snap = await Effect.runPromise(registry.get(simKey, h.mint));
+            if (evalRes.severity === "Red" && evalRes.trigger !== "NoTrigger") {
+              const res = await Effect.runPromise(
+                registry
+                  .send(simKey, h.mint, { type: "escalateRed", trigger: evalRes.trigger, now: nowSec }, monitor)
+                  .pipe(Effect.option),
+              );
+              if (res._tag === "Some") snap = res.value;
+            } else if (evalRes.severity === "Amber" && evalRes.trigger !== "NoTrigger") {
+              const res = await Effect.runPromise(
+                registry
+                  .send(simKey, h.mint, { type: "warn", trigger: evalRes.trigger, now: nowSec }, monitor)
+                  .pipe(Effect.option),
+              );
+              if (res._tag === "Some") snap = res.value;
+            }
+            this.persistPosition(snap);
+          }
+        }
+
+        this.ctx.storage.sql.exec(
+          `INSERT INTO watched_wallets (wallet, portfolio_mode, shadow_wallet, active_foreground_until, updated_at)
+           VALUES (?, 'shadow', ?, ?, ?)
+           ON CONFLICT(wallet) DO UPDATE SET
+             portfolio_mode = 'shadow',
+             shadow_wallet = excluded.shadow_wallet,
+             active_foreground_until = excluded.active_foreground_until,
+             updated_at = excluded.updated_at`,
+          auth.wallet,
+          shadowWallet,
+          nowMs + FOREGROUND_IDLE_MS,
+          nowSec,
+        );
+        const summary = await this.rebuildWalletSummary(auth.wallet);
+        return jsonRes({
+          ok: true,
+          mode: "shadow",
+          shadowWallet,
+          watchedCount: watchMints.length,
+          summary,
+          attribution: ATTRIBUTION,
+          disclaimer: RISK_DISCLAIMER,
+        });
+      }
+
+      if (method === "POST" && path === "/v1/portfolio/simulate-threat") {
+        const auth = await this.requireAuth(request);
+        if (auth instanceof Response) return auth;
+        const { portfolioMode } = this.getWalletMode(auth.wallet);
+        if (portfolioMode === "live") {
+          return jsonRes(
+            { error: "Cannot simulate threats on a Live wallet — switch to Synthetic or Shadow mode" },
+            400,
+          );
+        }
+        const body = (await request.json().catch(() => null)) as {
+          mint?: string;
+          severity?: "Amber" | "Red";
+        } | null;
+        if (!body?.mint || !isAddress(body.mint)) {
+          return jsonRes({ error: "Invalid mint address" }, 400);
+        }
+        const targetMint = body.mint;
+        const severity = body.severity === "Amber" ? "Amber" : "Red";
+        const simKey = `sim:${auth.wallet}`;
+        const registry = await this.initRegistry();
+        const current = await Effect.runPromise(registry.get(simKey, targetMint));
+        if (current.shield.status === "Ejected") {
+          const fresh = await Effect.runPromise(registry.startNextEpoch(simKey, targetMint));
+          this.persistPosition(fresh);
+        }
+        const nowSec = Math.floor(Date.now() / 1000);
+        const monitor = authenticateMonitor();
+        const ev =
+          severity === "Amber"
+            ? ({ type: "warn", trigger: "Drawdown", now: nowSec } as const)
+            : ({ type: "escalateRed", trigger: "LpDrain", now: nowSec } as const);
+        const next = await Effect.runPromise(
+          registry.send(simKey, targetMint, ev, monitor).pipe(Effect.catch(() => registry.get(simKey, targetMint))),
+        );
+        this.persistPosition(next);
+        const tag = portfolioMode === "synthetic" ? "[SYNTHETIC]" : "[SHADOW]";
+        this.ctx.storage.sql.exec(
+          "UPDATE token_telemetry SET reasons_json = ?, updated_at = ? WHERE mint = ?",
+          JSON.stringify([
+            `${tag} Simulated ${severity === "Red" ? "48% primary LP drain" : "-24% 15m drawdown"} — tap Slide-to-Eject`,
+          ]),
+          nowSec,
+          targetMint,
+        );
+        const summary = await this.rebuildWalletSummary(auth.wallet);
+        return jsonRes({
+          ok: true,
+          mint: targetMint,
+          status: next.shield.status,
+          summary,
+          attribution: ATTRIBUTION,
         });
       }
 
@@ -1474,6 +2021,7 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
           target?: string;
           slippageBps?: number;
           isDrill?: boolean;
+          isSimulated?: boolean;
           drillMode?: "simulate" | "mainnet";
         } | null;
 
@@ -1482,13 +2030,33 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
           return jsonRes({ error: "Invalid mint or SafeHarbor target" }, 400);
         }
 
-        const isDrillSim = Boolean(body.isDrill) && (body.drillMode ?? "simulate") === "simulate";
+        const { portfolioMode } = this.getWalletMode(auth.wallet);
+        const isDrill = Boolean(body.isDrill);
+        const isPortfolioSim = !isDrill && (Boolean(body.isSimulated) || portfolioMode !== "live");
+        const isDrillSim = isDrill && (body.drillMode ?? "simulate") === "simulate";
+
         const outputMint =
           isDrillSim && target === "Usdc" ? SAFE_HARBOR_MINTS.Usdy : SAFE_HARBOR_MINTS[target];
         const inputMint = isDrillSim ? DRILL_SIM_INPUT_MINT : body.mint;
 
+        if (inputMint === outputMint) {
+          return jsonRes({ error: "Input token is already the selected Safe Harbor" }, 400);
+        }
+
         let amountRaw = DRILL_SIM_AMOUNT_RAW;
-        if (!isDrillSim) {
+        if (isPortfolioSim) {
+          const row = this.ctx.storage.sql
+            .exec<{ balance_raw: string }>(
+              "SELECT balance_raw FROM wallet_holdings WHERE wallet = ? AND mint = ?",
+              `sim:${auth.wallet}`,
+              body.mint,
+            )
+            .toArray()[0];
+          if (!row || !row.balance_raw || row.balance_raw === "0") {
+            return jsonRes({ error: "Zero simulated balance for this token" }, 400);
+          }
+          amountRaw = row.balance_raw;
+        } else if (!isDrillSim) {
           const liveBal = await getWalletTokenBalanceRaw(this.rpcUrl, auth.wallet, body.mint);
           if (liveBal <= 0n) {
             return jsonRes({ error: "Zero on-chain balance for this token" }, 400);
@@ -1514,7 +2082,7 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
           minOutAmount: quote.otherAmountThreshold,
           priceImpactPct: Number(quote.priceImpactPct || "0"),
           routeCount: quote.routePlan.length,
-          isDrillSim,
+          isDrillSim: isDrillSim || isPortfolioSim,
           attribution: ATTRIBUTION,
         });
       }
@@ -1527,6 +2095,7 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
           target?: string;
           slippageBps?: number;
           isDrill?: boolean;
+          isSimulated?: boolean;
           drillMode?: "simulate" | "mainnet";
         } | null;
 
@@ -1535,10 +2104,17 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
           return jsonRes({ error: "Invalid mint or SafeHarbor target" }, 400);
         }
 
+        const { portfolioMode } = this.getWalletMode(auth.wallet);
         const isDrill = Boolean(body.isDrill);
+        const isPortfolioSim = !isDrill && (Boolean(body.isSimulated) || portfolioMode !== "live");
         const drillMode = body.drillMode ?? "simulate";
         const isDrillSim = isDrill && drillMode === "simulate";
-        const keyWallet = isDrill ? `drill:${auth.wallet}` : auth.wallet;
+        const isAnySim = isDrillSim || isPortfolioSim;
+        const keyWallet = isDrill
+          ? `drill:${auth.wallet}`
+          : isPortfolioSim
+            ? `sim:${auth.wallet}`
+            : auth.wallet;
 
         const registry = await this.initRegistry();
         const current = await Effect.runPromise(registry.get(keyWallet, body.mint));
@@ -1556,8 +2132,24 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
           isDrillSim && target === "Usdc" ? SAFE_HARBOR_MINTS.Usdy : SAFE_HARBOR_MINTS[target];
         const inputMint = isDrillSim ? DRILL_SIM_INPUT_MINT : body.mint;
 
+        if (inputMint === outputMint) {
+          return jsonRes({ error: "Input token is already the selected Safe Harbor" }, 400);
+        }
+
         let amountRaw = DRILL_SIM_AMOUNT_RAW;
-        if (!isDrillSim) {
+        if (isPortfolioSim) {
+          const row = this.ctx.storage.sql
+            .exec<{ balance_raw: string }>(
+              "SELECT balance_raw FROM wallet_holdings WHERE wallet = ? AND mint = ?",
+              `sim:${auth.wallet}`,
+              body.mint,
+            )
+            .toArray()[0];
+          if (!row || !row.balance_raw || row.balance_raw === "0") {
+            return jsonRes({ error: "Zero simulated balance for this token" }, 400);
+          }
+          amountRaw = row.balance_raw;
+        } else if (!isDrillSim) {
           const liveBal = await getWalletTokenBalanceRaw(this.rpcUrl, auth.wallet, body.mint);
           if (liveBal <= 0n) {
             return jsonRes({ error: "Zero on-chain balance for this token" }, 400);
@@ -1573,17 +2165,35 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
           this.env.JUPITER_API_KEY,
           { inputMint, outputMint, amountRaw, slippageBps },
         );
-        const swap = await buildJupiterSwapTx(
-          this.env.JUPITER_API_BASE_URL,
-          this.env.JUPITER_API_KEY,
-          quote,
-          auth.wallet,
-        );
 
-        assertSingleSignerSwapTx(swap.swapTransaction);
-        const simulation = await simulateUnsignedSwap(this.rpcUrl, swap.swapTransaction);
+        let swapTransactionBase64 = "";
+        let lastValidBlockHeight = 0;
+        let simulation: { ok: boolean; err: unknown; unitsConsumed: number } = {
+          ok: true,
+          err: null,
+          unitsConsumed: 0,
+        };
 
-        if (!isDrillSim && !simulation.ok) {
+        try {
+          const swap = await buildJupiterSwapTx(
+            this.env.JUPITER_API_BASE_URL,
+            this.env.JUPITER_API_KEY,
+            quote,
+            auth.wallet,
+          );
+          assertSingleSignerSwapTx(swap.swapTransaction);
+          swapTransactionBase64 = swap.swapTransaction;
+          lastValidBlockHeight = swap.lastValidBlockHeight;
+          simulation = await simulateUnsignedSwap(this.rpcUrl, swap.swapTransaction);
+        } catch (err) {
+          if (!isPortfolioSim) {
+            throw err;
+          }
+          // Simulated portfolio wallets do not hold the synthetic/shadow token ATA on-chain;
+          // the live Jupiter v1 quote above already verified liquidity and route output.
+        }
+
+        if (!isAnySim && !simulation.ok) {
           return jsonRes(
             {
               error: "Pre-flight simulateTransaction failed — swap aborted before locking",
@@ -1625,15 +2235,23 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
           locked.epoch,
           target,
           amountRaw,
-          swap.lastValidBlockHeight,
+          lastValidBlockHeight,
           quoteExpiresAt,
-          isDrill ? 1 : 0,
-          drillMode,
+          isAnySim ? 1 : 0,
+          isPortfolioSim ? portfolioMode : drillMode,
           nowSec,
         );
 
         await this.scheduleNextAlarm();
         await this.rebuildWalletSummary(auth.wallet);
+
+        const simBadge = isDrillSim
+          ? "[DRILL — SIMULATED]"
+          : isPortfolioSim
+            ? portfolioMode === "synthetic"
+              ? "[SYNTHETIC — SIMULATED]"
+              : "[SHADOW — SIMULATED]"
+            : undefined;
 
         return jsonRes({
           mint: body.mint,
@@ -1641,10 +2259,11 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
           epoch: locked.epoch,
           status: locked.shield.status,
           quoteExpiresAt,
-          swapTransactionBase64: swap.swapTransaction,
-          lastValidBlockHeight: swap.lastValidBlockHeight,
+          swapTransactionBase64,
+          lastValidBlockHeight,
           simulation,
-          isDrillSim,
+          isDrillSim: isAnySim,
+          simBadge,
           preview: {
             inAmount: quote.inAmount,
             outAmount: quote.outAmount,
@@ -1664,12 +2283,20 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
           signature?: string;
           outcome?: "cancelled" | "request-declined" | "session-closed" | "drill-simulated";
           isDrill?: boolean;
+          isSimulated?: boolean;
         } | null;
 
         if (!body?.mint || !isAddress(body.mint)) {
           return jsonRes({ error: "Invalid mint" }, 400);
         }
-        const keyWallet = body.isDrill ? `drill:${auth.wallet}` : auth.wallet;
+        const { portfolioMode } = this.getWalletMode(auth.wallet);
+        const isDrill = Boolean(body.isDrill);
+        const isPortfolioSim = !isDrill && (Boolean(body.isSimulated) || portfolioMode !== "live");
+        const keyWallet = isDrill
+          ? `drill:${auth.wallet}`
+          : isPortfolioSim
+            ? `sim:${auth.wallet}`
+            : auth.wallet;
         const registry = await this.initRegistry();
         const nowSec = Math.floor(Date.now() / 1000);
 
@@ -1710,18 +2337,87 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
           });
         }
 
-        if (body.outcome === "drill-simulated" && body.isDrill) {
+        if (body.outcome === "drill-simulated" && (isDrill || isPortfolioSim)) {
+          const inflightTargetRow = this.ctx.storage.sql
+            .exec<{ target: string }>(
+              "SELECT target FROM eject_inflight WHERE wallet = ? AND mint = ?",
+              keyWallet,
+              body.mint,
+            )
+            .toArray()[0];
           const system = authenticateSystem();
           const settled = await Effect.runPromise(
             registry.send(keyWallet, body.mint, { type: "confirmEject", now: nowSec }, system),
           );
           this.persistPosition(settled);
           this.ctx.storage.sql.exec("DELETE FROM eject_inflight WHERE wallet = ? AND mint = ?", keyWallet, body.mint);
+
+          if (isPortfolioSim) {
+            const simHolding = this.ctx.storage.sql
+              .exec<{ value_usd: number }>(
+                "SELECT value_usd FROM wallet_holdings WHERE wallet = ? AND mint = ?",
+                keyWallet,
+                body.mint,
+              )
+              .toArray()[0];
+            const creditUsd = simHolding?.value_usd ?? 0;
+            this.ctx.storage.sql.exec(
+              "UPDATE wallet_holdings SET balance_raw = '0', balance_ui = 0, value_usd = 0, updated_at = ? WHERE wallet = ? AND mint = ?",
+              nowSec,
+              keyWallet,
+              body.mint,
+            );
+            const targetKey = parseSafeHarbor(inflightTargetRow?.target ?? "Usdc") ?? "Usdc";
+            const targetMint = SAFE_HARBOR_MINTS[targetKey];
+            const meta = SAFE_HARBOR_META[targetKey];
+            if (creditUsd > 0) {
+              const existingHarbor = this.ctx.storage.sql
+                .exec<{ balance_ui: number; value_usd: number }>(
+                  "SELECT balance_ui, value_usd FROM wallet_holdings WHERE wallet = ? AND mint = ?",
+                  keyWallet,
+                  targetMint,
+                )
+                .toArray()[0];
+              const deltaUi = targetKey === "Usdc" || targetKey === "Usdy" ? creditUsd : creditUsd / 3000;
+              if (existingHarbor) {
+                const nextUi = existingHarbor.balance_ui + deltaUi;
+                const nextUsd = Number((existingHarbor.value_usd + creditUsd).toFixed(2));
+                this.ctx.storage.sql.exec(
+                  "UPDATE wallet_holdings SET balance_ui = ?, value_usd = ?, updated_at = ? WHERE wallet = ? AND mint = ?",
+                  nextUi,
+                  nextUsd,
+                  nowSec,
+                  keyWallet,
+                  targetMint,
+                );
+              } else {
+                this.ctx.storage.sql.exec(
+                  `INSERT INTO wallet_holdings (wallet, mint, symbol, name, decimals, balance_raw, balance_ui, value_usd, price_change_24h, is_exempt, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 1, ?)`,
+                  keyWallet,
+                  targetMint,
+                  meta.symbol,
+                  meta.name,
+                  meta.decimals,
+                  String(Math.round(deltaUi * Math.pow(10, meta.decimals))),
+                  deltaUi,
+                  Number(creditUsd.toFixed(2)),
+                  nowSec,
+                );
+              }
+            }
+          }
+
           await this.rebuildWalletSummary(auth.wallet);
+          const badge = isDrill
+            ? "[DRILL — SIMULATED]"
+            : portfolioMode === "synthetic"
+              ? "[SYNTHETIC — SIMULATED]"
+              : "[SHADOW — SIMULATED]";
           return jsonRes({
             status: settled.shield.status,
             simulatedDrill: true,
-            badge: "[DRILL — SIMULATED]",
+            badge,
             attribution: ATTRIBUTION,
           });
         }

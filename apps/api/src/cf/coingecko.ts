@@ -100,6 +100,7 @@ export async function fetchWalletBalances(
   sql: SqlLike,
   cap: number,
   wallet: string,
+  minValueUsd = 0.1,
 ): Promise<WalletBalancesResult> {
   interface RawBalance {
     address?: string;
@@ -123,7 +124,7 @@ export async function fetchWalletBalances(
     apiKey,
     sql,
     cap,
-    `/onchain/wallets/${encodeURIComponent(wallet)}/balances?networks=solana&value_usd_min=1&per_page=50`,
+    `/onchain/wallets/${encodeURIComponent(wallet)}/balances?networks=solana&value_usd_min=${minValueUsd}&per_page=50`,
   );
   const attrs = data?.data?.attributes;
   const rawBalances = attrs?.balances ?? [];
