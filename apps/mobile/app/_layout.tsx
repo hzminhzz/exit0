@@ -2,20 +2,69 @@ import * as Notifications from 'expo-notifications'
 import { ShareIntentProvider, useShareIntentContext } from 'expo-share-intent'
 import { Stack, useRouter } from 'expo-router'
 import { StatusBar } from 'expo-status-bar'
-import React, { useEffect } from 'react'
+import React, { useCallback, useEffect, useRef } from 'react'
 import { GestureHandlerRootView } from 'react-native-gesture-handler'
 import 'react-native-reanimated'
 import { AppProviders } from '@/components/app-providers'
-import { configureCriticalNotifications } from '@/lib/notifications'
+import { acknowledgeAlarm, loadSavedSession } from '@/lib/api'
+import { ACTION_SILENCE_ALARM, configureCriticalNotifications } from '@/lib/notifications'
 import { parseShareTarget } from '@/lib/share-parser'
 
 function IntentAndNotificationBridge() {
   const router = useRouter()
   const { hasShareIntent, shareIntent, resetShareIntent } = useShareIntentContext()
+  const handledNotificationsRef = useRef<Set<string>>(new Set())
+
+  const handleNotificationResponse = useCallback(
+    async (response: Notifications.NotificationResponse | null) => {
+      if (!response) return
+      const reqId = response.notification.request.identifier
+      if (handledNotificationsRef.current.has(reqId)) return
+      handledNotificationsRef.current.add(reqId)
+
+      const data = response.notification.request.content.data as {
+        mint?: string
+        symbol?: string
+        status?: string
+        isDrill?: boolean
+        isSimulated?: boolean
+        simMode?: string
+      }
+      if (!data?.mint) return
+
+      if (response.actionIdentifier === ACTION_SILENCE_ALARM) {
+        const session = await loadSavedSession()
+        if (session) {
+          await acknowledgeAlarm(session.token, {
+            mint: data.mint,
+            isDrill: Boolean(data.isDrill),
+            isSimulated: Boolean(data.isSimulated),
+          }).catch(() => undefined)
+        }
+        return
+      }
+
+      router.push({
+        pathname: '/eject/[mint]',
+        params: {
+          mint: data.mint,
+          drill: data.isDrill ? '1' : '0',
+          sim: data.isSimulated && !data.isDrill ? '1' : '0',
+          mode: data.simMode ?? '',
+          status: data.status ?? 'Red',
+          symbol: data.symbol ?? '',
+        },
+      })
+    },
+    [router],
+  )
 
   useEffect(() => {
     void configureCriticalNotifications()
-  }, [])
+    void Notifications.getLastNotificationResponseAsync().then((last) => {
+      void handleNotificationResponse(last)
+    })
+  }, [handleNotificationResponse])
 
   useEffect(() => {
     if (!hasShareIntent) return
@@ -36,22 +85,10 @@ function IntentAndNotificationBridge() {
 
   useEffect(() => {
     const sub = Notifications.addNotificationResponseReceivedListener((response) => {
-      const data = response.notification.request.content.data as {
-        mint?: string
-        isDrill?: boolean
-      }
-      if (data?.mint) {
-        router.push({
-          pathname: '/eject/[mint]',
-          params: {
-            mint: data.mint,
-            drill: data.isDrill ? '1' : '0',
-          },
-        })
-      }
+      void handleNotificationResponse(response)
     })
     return () => sub.remove()
-  }, [router])
+  }, [handleNotificationResponse])
 
   return null
 }

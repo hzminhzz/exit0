@@ -14,13 +14,17 @@ A watched token position tracks its current **status**, the timestamp of the
 last high-priority alarm (**lastAlertAt**), the number of alarms fired
 (**alertCount**), the active safe-harbor escape target (**ejectTarget**) and
 quote expiry timestamp (**quoteExpiresAt**) while an eject transaction is in
-flight, and a monotonic **clock** in Unix seconds.
+flight, the active mobile alarm escalation state (**alarm**), the timestamp the
+owner silenced the alarm (**alarmAckAt**), the number of high-priority push
+dispatches (**pushCount**), and a monotonic **clock** in Unix seconds.
 
 ```quint
 type Status = Green | Amber | Red | Ejecting | Ejected
 type SafeHarbor = NoTarget | Usdc | Usdy | Gldx | Xaut0
 type Trigger = NoTrigger | LpDrain | AuthorityMutation | InsiderDump | Drawdown
 type Actor = Monitor | WalletOwner | System
+type AlarmState = Silent | Banner | Siren
+type PortfolioMode = Live | Synthetic | Shadow
 type Shield = {
   status: Status,
   lastAlertAt: int,
@@ -28,6 +32,9 @@ type Shield = {
   alertCount: int,
   ejectTarget: SafeHarbor,
   quoteExpiresAt: int,
+  alarm: AlarmState,
+  alarmAckAt: int,
+  pushCount: int,
   clock: int,
 }
 ```
@@ -79,6 +86,9 @@ pure val initial: Shield = {
   alertCount: 0,
   ejectTarget: NoTarget,
   quoteExpiresAt: 0,
+  alarm: Silent,
+  alarmAckAt: 0,
+  pushCount: 0,
   clock: 0,
 }
 ```
@@ -106,6 +116,8 @@ pure def warn(s: Shield, trigger: Trigger, now: int, by: Actor): Shield = {
   lastAlertAt: now,
   lastTrigger: trigger,
   alertCount: s.alertCount + 1,
+  alarm: Banner,
+  pushCount: s.pushCount + 1,
   clock: now,
 }
 ```
@@ -134,6 +146,8 @@ pure def escalateRed(s: Shield, trigger: Trigger, now: int, by: Actor): Shield =
   lastAlertAt: now,
   lastTrigger: trigger,
   alertCount: s.alertCount + 1,
+  alarm: Siren,
+  pushCount: s.pushCount + 1,
   clock: now,
 }
 ```
@@ -153,6 +167,7 @@ pure def recover(s: Shield, now: int, by: Actor): Shield = {
   ...s,
   status: Green,
   lastTrigger: NoTrigger,
+  alarm: Silent,
   clock: now,
 }
 ```
@@ -199,6 +214,7 @@ pure def beginEject(s: Shield, target: SafeHarbor, quoteExpiresAt: int, now: int
   status: Ejecting,
   ejectTarget: target,
   quoteExpiresAt: quoteExpiresAt,
+  alarm: Silent,
   clock: now,
 }
 ```
@@ -226,6 +242,7 @@ pure def confirmEject(s: Shield, now: int, by: Actor): Shield = {
   status: Ejected,
   ejectTarget: NoTarget,
   quoteExpiresAt: 0,
+  alarm: Silent,
   clock: now,
 }
 ```
@@ -247,6 +264,7 @@ pure def abortEject(s: Shield, now: int, by: Actor): Shield = {
   status: Red,
   ejectTarget: NoTarget,
   quoteExpiresAt: 0,
+  alarm: Banner,
   clock: now,
 }
 ```
@@ -255,7 +273,12 @@ pure def abortEject(s: Shield, now: int, by: Actor): Shield = {
 
 ```quint
 pure def stepEjectedIsTerminal(before: Shield, after: Shield): bool =
-  before.status == Ejected implies (after.status == Ejected and after.alertCount == before.alertCount)
+  before.status == Ejected implies (
+    after.status == Ejected and
+    after.alertCount == before.alertCount and
+    after.alarm == Silent and
+    after.pushCount == before.pushCount
+  )
 ```
 
 ### A position can reach EJECTING and settle as EJECTED
@@ -264,4 +287,87 @@ pure def stepEjectedIsTerminal(before: Shield, after: Shield): bool =
 pure def sometimesEjecting(s: Shield): bool = s.status == Ejecting and s.ejectTarget != NoTarget
 
 pure def sometimesEjected(s: Shield): bool = s.status == Ejected and s.alertCount > 0
+```
+
+## Story: Aggressive emergency alarm and safe simulation
+
+> As a Solana mobile trader relying on Exit0 for sub-second rug exits, I want
+> every RED escalation to arm an aggressive Siren alarm and push dispatch
+> immediately, let me silence the siren while keeping the threat active, and
+> guarantee that Synthetic, Shadow, and Fire Drill simulations can never
+> request a real spendable Mainnet transaction or spoof Live wallet alerts.
+
+### Alarm state stays consistent with threat status and push count matches emitted alerts
+
+A `Green`, `Ejecting`, or `Ejected` position never holds an active alarm, only a
+`Red` position may arm `Siren`, `alarmAckAt` never exceeds `clock`, and
+`pushCount` stays equal to `alertCount` so no alert is silently dropped or
+double-dispatched.
+
+```quint
+pure def alwaysAlarmMatchesStatus(s: Shield): bool =
+  (s.status == Green implies s.alarm == Silent) and
+  (s.status == Ejecting implies s.alarm == Silent) and
+  (s.status == Ejected implies s.alarm == Silent) and
+  (s.alarm == Siren implies s.status == Red) and
+  s.alarmAckAt >= 0 and
+  s.alarmAckAt <= s.clock
+
+pure def alwaysPushCountTracksAlerts(s: Shield): bool =
+  s.pushCount >= 0 and s.pushCount == s.alertCount
+```
+
+### Wallet owner can silence an active Banner or Siren without clearing the underlying threat
+
+Only `WalletOwner` may acknowledge and silence an active alarm. Silencing sets
+`alarm` to `Silent` and records `alarmAckAt`, while leaving `Amber` or `Red`
+threat status intact so the trader can review the Jupiter quote and Slide-to-Eject.
+
+```quint
+pure def canAcknowledgeAlarm(s: Shield, now: int, by: Actor): bool =
+  by == WalletOwner and
+  s.alarm != Silent and
+  now >= s.clock
+
+pure def acknowledgeAlarm(s: Shield, now: int, by: Actor): Shield = {
+  ...s,
+  alarm: Silent,
+  alarmAckAt: now,
+  clock: now,
+}
+```
+
+### Every new RED alert arms Siren and increments high-priority push dispatch
+
+```quint
+pure def stepRedEscalationArmsSiren(before: Shield, after: Shield): bool =
+  (after.status == Red and after.alertCount > before.alertCount) implies (
+    after.alarm == Siren and after.pushCount == before.pushCount + 1
+  )
+```
+
+### Siren and acknowledged RED states are reachable
+
+```quint
+pure def sometimesSiren(s: Shield): bool = s.status == Red and s.alarm == Siren and s.pushCount > 0
+
+pure def sometimesAckedRed(s: Shield): bool = s.status == Red and s.alarm == Silent and s.alarmAckAt > 0
+```
+
+### Live wallets never accept simulated threats, and simulated or drill flows never broadcast Mainnet swaps
+
+Only `Synthetic` or `Shadow` portfolio modes allow threat injection, and only a
+non-drill `Live` position may broadcast a real Mainnet swap transaction.
+
+```quint
+pure def allowsThreatSimulation(mode: PortfolioMode): bool = mode != Live
+
+pure def allowsMainnetBroadcast(mode: PortfolioMode, isDrill: bool): bool =
+  mode == Live and not(isDrill)
+
+pure def lawLiveNeverSimulatesThreat(mode: PortfolioMode): bool =
+  mode == Live implies not(allowsThreatSimulation(mode))
+
+pure def lawSimulatedNeverBroadcastsMainnet(mode: PortfolioMode, isDrill: bool): bool =
+  (mode != Live or isDrill) implies not(allowsMainnetBroadcast(mode, isDrill))
 ```

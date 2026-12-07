@@ -21,7 +21,7 @@
       "blockedPermissions": ["android.permission.SYSTEM_ALERT_WINDOW"],
       "predictiveBackGestureEnabled": false,
       "package": "com.exit0.app",
-      "versionCode": 4
+      "versionCode": 5
     },
     "web": {
       "output": "static",
@@ -53,7 +53,8 @@
       [
         "expo-notifications",
         {
-          "color": "#EF4444"
+          "color": "#EF4444",
+          "sounds": ["./assets/sounds/exit0_siren.wav"]
         }
       ],
       [

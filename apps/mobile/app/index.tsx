@@ -1,5 +1,6 @@
 import { SeekerConnectButton } from '@solana-mobile/seeker-connect-react-native'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
+import * as Haptics from 'expo-haptics'
 import { useRouter } from 'expo-router'
 import React, { useEffect, useRef, useState } from 'react'
 import {
@@ -15,6 +16,7 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context'
 import { useSeekerWallet } from '@/components/seeker-wallet-provider'
 import {
+  acknowledgeAlarm,
   authenticateWithWallet,
   clearSession,
   fetchWalletPositions,
@@ -24,11 +26,12 @@ import {
   setPortfolioMode,
   simulatePositionThreat,
   triggerFireDrill,
+  type ActiveSirenInfo,
   type Exit0Session,
   type PortfolioMode,
   type PositionShieldItem,
 } from '@/lib/api'
-import { fireLocalThreatNotification } from '@/lib/notifications'
+import { fireLocalThreatNotification, scheduleLockscreenAlarmTest, tryGetExpoPushToken } from '@/lib/notifications'
 import { parseShareTarget } from '@/lib/share-parser'
 import { syncAndroidWidget } from '@/lib/widget-sync'
 import { ellipsify } from '@/utils/ellipsify'
@@ -60,6 +63,7 @@ export default function ShieldHomeScreen() {
   const [scanInput, setScanInput] = useState('')
   const [showShadowForm, setShowShadowForm] = useState(false)
   const [shadowInput, setShadowInput] = useState('')
+  const [noticeMsg, setNoticeMsg] = useState<string | null>(null)
   const seenAlertsRef = useRef<Map<string, number>>(new Map())
 
   useEffect(() => {
@@ -85,19 +89,41 @@ export default function ShieldHomeScreen() {
     void syncAndroidWidget(data.summary)
 
     for (const pos of data.positions) {
-      const key = `${pos.isDrill ? 'drill:' : ''}${pos.mint}:${pos.epoch}`
+      const key = `${pos.isDrill ? 'drill:' : pos.simMode ? `${pos.simMode}:` : ''}${pos.mint}:${pos.epoch}`
+      const pushCounter = pos.pushCount ?? pos.alertCount
       const prevCount = seenAlertsRef.current.get(key) ?? 0
-      if ((pos.status === 'Red' || pos.status === 'Amber') && pos.alertCount > prevCount) {
-        seenAlertsRef.current.set(key, pos.alertCount)
+      if ((pos.alarm === 'Siren' || pos.alarm === 'Banner') && pushCounter > prevCount) {
+        seenAlertsRef.current.set(key, pushCounter)
         void fireLocalThreatNotification({
-          title: pos.isDrill ? `[DRILL] RED ALERT: ${pos.symbol}` : `Exit0 ${pos.status.toUpperCase()}: ${pos.symbol}`,
-          body: pos.reasons[0] || `Trigger: ${pos.lastTrigger}. Tap to Slide-to-Eject.`,
+          title:
+            pos.alarm === 'Siren'
+              ? `EXIT0 RED SIREN: ${pos.symbol}`
+              : pos.isDrill
+                ? `[DRILL] ALERT: ${pos.symbol}`
+                : `Exit0 ${pos.status.toUpperCase()}: ${pos.symbol}`,
+          body: pos.reasons[0] || `Trigger: ${pos.lastTrigger}. Tap EJECT NOW → USDC.`,
           mint: pos.mint,
+          symbol: pos.symbol,
+          status: pos.status,
+          alarm: pos.alarm,
           isDrill: pos.isDrill,
+          isSimulated: pos.isSimulated,
+          simMode: pos.simMode,
         })
       }
     }
   }, [positionsQuery.data])
+
+  const activeSiren = positionsQuery.data?.activeSiren ?? null
+
+  useEffect(() => {
+    if (!activeSiren) return
+    void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error)
+    const timer = setInterval(() => {
+      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error)
+    }, 1500)
+    return () => clearInterval(timer)
+  }, [activeSiren])
 
   async function handleConnect() {
     setErrorMsg(null)
@@ -122,7 +148,8 @@ export default function ShieldHomeScreen() {
         signMessages,
       })
       setBusyMessage('Syncing CoinGecko holdings & Token-2022 audit...')
-      const watchRes = await registerWatch(nextSession.token)
+      const pushToken = await tryGetExpoPushToken()
+      const watchRes = await registerWatch(nextSession.token, pushToken)
       await syncAndroidWidget(watchRes.summary)
       setSession(nextSession)
       await queryClient.invalidateQueries({ queryKey: ['wallet-positions', nextSession.wallet] })
@@ -244,6 +271,40 @@ export default function ShieldHomeScreen() {
     }
   }
 
+  async function handleSilenceSiren(siren: ActiveSirenInfo) {
+    if (!session) return
+    setErrorMsg(null)
+    try {
+      const res = await acknowledgeAlarm(session.token, {
+        mint: siren.mint,
+        isDrill: siren.isDrill,
+        isSimulated: siren.isSimulated,
+      })
+      await syncAndroidWidget(res.summary)
+      await queryClient.invalidateQueries({ queryKey: ['wallet-positions', session.wallet] })
+    } catch (err) {
+      setErrorMsg(formatError(err))
+    }
+  }
+
+  async function handleTestLockscreenAlarm() {
+    setErrorMsg(null)
+    const firstRisky = positionsQuery.data?.positions[0]
+    try {
+      await scheduleLockscreenAlarmTest({
+        mint: firstRisky?.mint ?? '7GCihgDB8fe6KNjn2MYtkzZcRjQy3t9GHdC8uHYmW2hr',
+        symbol: firstRisky?.symbol ?? 'POPCAT',
+        isDrill: firstRisky ? firstRisky.isDrill : true,
+        isSimulated: firstRisky ? Boolean(firstRisky.isSimulated) : true,
+        simMode: firstRisky?.simMode ?? 'synthetic',
+      })
+      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning)
+      setNoticeMsg('5s Lockscreen Siren armed — lock your phone now; siren + EJECT action fires in 5 seconds.')
+    } catch (err) {
+      setErrorMsg(formatError(err))
+    }
+  }
+
   function handlePositionPress(pos: PositionShieldItem) {
     if (pos.status === 'Red' || pos.status === 'Amber' || pos.status === 'Ejecting') {
       router.push({
@@ -330,6 +391,43 @@ export default function ShieldHomeScreen() {
           </View>
         ) : (
           <>
+            {activeSiren ? (
+              <View testID="red-siren-banner" style={styles.sirenBanner}>
+                <View style={styles.sirenTopRow}>
+                  <Text style={styles.sirenTitle}>RED SIREN ACTIVE — {activeSiren.symbol}</Text>
+                </View>
+                <Text style={styles.sirenReason}>{activeSiren.reason}</Text>
+                <View style={styles.actionRow}>
+                  <Pressable
+                    testID="siren-eject-btn"
+                    style={styles.sirenEjectBtn}
+                    onPress={() =>
+                      router.push({
+                        pathname: '/eject/[mint]',
+                        params: {
+                          mint: activeSiren.mint,
+                          drill: activeSiren.isDrill ? '1' : '0',
+                          sim: activeSiren.isSimulated && !activeSiren.isDrill ? '1' : '0',
+                          mode: activeSiren.simMode ?? '',
+                          status: 'Red',
+                          symbol: activeSiren.symbol,
+                        },
+                      })
+                    }
+                  >
+                    <Text style={styles.sirenEjectBtnText}>EJECT {activeSiren.symbol} NOW →</Text>
+                  </Pressable>
+                  <Pressable
+                    testID="siren-silence-btn"
+                    style={styles.sirenSilenceBtn}
+                    onPress={() => handleSilenceSiren(activeSiren)}
+                  >
+                    <Text style={styles.sirenSilenceBtnText}>SILENCE SIREN</Text>
+                  </Pressable>
+                </View>
+              </View>
+            ) : null}
+
             <View style={[styles.heroCard, { borderColor: heroPalette.border }]}>
               <View style={styles.heroTopRow}>
                 <View style={[styles.statusPill, { backgroundColor: heroPalette.bg }]}>
@@ -475,6 +573,21 @@ export default function ShieldHomeScreen() {
                     <Text style={styles.ghostBtnText}>Reset Drill</Text>
                   </Pressable>
                 ) : null}
+              </View>
+            ) : null}
+
+            <Pressable
+              testID="test-lockscreen-alarm-btn"
+              style={styles.alarmTestBtn}
+              onPress={handleTestLockscreenAlarm}
+              disabled={Boolean(busyMessage)}
+            >
+              <Text style={styles.alarmTestBtnText}>TEST 5s LOCKSCREEN SIREN ALARM</Text>
+            </Pressable>
+
+            {noticeMsg ? (
+              <View style={styles.bannerInfo}>
+                <Text style={styles.bannerInfoText}>{noticeMsg}</Text>
               </View>
             ) : null}
 
@@ -748,6 +861,43 @@ const styles = StyleSheet.create({
     borderRadius: 8,
   },
   simTriggerBtnText: { color: '#FECACA', fontSize: 11, fontWeight: '800' },
+  sirenBanner: {
+    backgroundColor: '#450A0A',
+    borderColor: '#EF4444',
+    borderWidth: 2,
+    borderRadius: 16,
+    padding: 14,
+    gap: 8,
+  },
+  sirenTopRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  sirenTitle: { color: '#FEE2E2', fontSize: 15, fontWeight: '900', letterSpacing: 0.6 },
+  sirenReason: { color: '#FCA5A5', fontSize: 12, lineHeight: 17 },
+  sirenEjectBtn: {
+    flex: 1,
+    backgroundColor: '#DC2626',
+    paddingVertical: 11,
+    borderRadius: 10,
+    alignItems: 'center',
+  },
+  sirenEjectBtnText: { color: '#FFFFFF', fontSize: 12, fontWeight: '900' },
+  sirenSilenceBtn: {
+    backgroundColor: '#1E293B',
+    borderColor: '#64748B',
+    borderWidth: 1,
+    paddingHorizontal: 12,
+    justifyContent: 'center',
+    borderRadius: 10,
+  },
+  sirenSilenceBtnText: { color: '#E2E8F0', fontSize: 11, fontWeight: '800' },
+  alarmTestBtn: {
+    backgroundColor: '#1E1B4B',
+    borderColor: '#6366F1',
+    borderWidth: 1,
+    borderRadius: 12,
+    paddingVertical: 11,
+    alignItems: 'center',
+  },
+  alarmTestBtnText: { color: '#C7D2FE', fontSize: 12, fontWeight: '800', letterSpacing: 0.4 },
   input: {
     backgroundColor: '#090D16',
     borderColor: '#334155',

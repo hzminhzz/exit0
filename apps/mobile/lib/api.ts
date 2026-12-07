@@ -7,6 +7,7 @@ export const EXIT0_SESSION_KEY = 'exit0:session:v1'
 
 export type SafeHarborTarget = 'Usdc' | 'Usdy' | 'Gldx' | 'Xaut0'
 export type ShieldStatus = 'Green' | 'Amber' | 'Red' | 'Ejecting' | 'Ejected'
+export type AlarmState = 'Silent' | 'Banner' | 'Siren'
 export type PortfolioMode = 'live' | 'synthetic' | 'shadow'
 
 export interface Exit0Session {
@@ -43,6 +44,9 @@ export interface PositionShieldItem {
   readonly priceChange24h: number
   readonly epoch: number
   readonly status: ShieldStatus
+  readonly alarm?: AlarmState
+  readonly alarmAckAt?: number
+  readonly pushCount?: number
   readonly lastTrigger: string
   readonly alertCount: number
   readonly ejectTarget: string
@@ -56,6 +60,16 @@ export interface PositionShieldItem {
   readonly simMode?: 'synthetic' | 'shadow'
 }
 
+export interface ActiveSirenInfo {
+  readonly mint: string
+  readonly symbol: string
+  readonly reason: string
+  readonly isDrill: boolean
+  readonly isSimulated: boolean
+  readonly simMode?: 'synthetic' | 'shadow'
+  readonly pushCount: number
+}
+
 export interface WalletPositionsResponse {
   readonly wallet: string
   readonly portfolioMode?: PortfolioMode
@@ -63,6 +77,7 @@ export interface WalletPositionsResponse {
   readonly seekerVerified: boolean
   readonly watchCap: number
   readonly summary: WalletShieldSummary
+  readonly activeSiren?: ActiveSirenInfo | null
   readonly positions: ReadonlyArray<PositionShieldItem>
   readonly safeHarbors: ReadonlyArray<{
     readonly mint: string
@@ -119,6 +134,10 @@ export interface EjectQuoteResponse {
   readonly mint: string
   readonly inputMint: string
   readonly outputMint: string
+  readonly inputSymbol?: string
+  readonly outputSymbol?: string
+  readonly inputDecimals?: number
+  readonly outputDecimals?: number
   readonly target: SafeHarborTarget
   readonly slippageBps: number
   readonly inAmount: string
@@ -376,8 +395,27 @@ export async function simulatePositionThreat(
     ok: boolean
     mint: string
     status: ShieldStatus
+    alarm?: AlarmState
     summary: WalletShieldSummary
   }>('/v1/portfolio/simulate-threat', { method: 'POST', body: JSON.stringify(body) }, token)
+}
+
+export async function acknowledgeAlarm(
+  token: string,
+  body: {
+    mint: string
+    isDrill?: boolean
+    isSimulated?: boolean
+  },
+) {
+  return apiJson<{
+    ok: boolean
+    mint: string
+    status: ShieldStatus
+    alarm: AlarmState
+    alarmAckAt: number
+    summary: WalletShieldSummary
+  }>('/v1/shield/ack', { method: 'POST', body: JSON.stringify(body) }, token)
 }
 
 export async function triggerFireDrill(token: string, mode: 'simulate' | 'mainnet' = 'simulate') {

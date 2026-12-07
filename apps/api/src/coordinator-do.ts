@@ -1,5 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import {
+  allowsMainnetBroadcast,
+  allowsThreatSimulation,
   authenticateMonitor,
   authenticateSystem,
   authenticateWalletOwner,
@@ -7,6 +9,8 @@ import {
   EXEMPT_BLUECHIP_MINTS,
   SAFE_HARBOR_MINTS,
   ShieldRegistry,
+  type AlarmState,
+  type PortfolioMode as SpecPortfolioMode,
   type PositionEpochSnapshot,
   type SafeHarbor,
   type Shield,
@@ -274,6 +278,31 @@ const STATUS_RANK: Record<string, number> = {
   Ejected: 1,
 };
 
+function toSpecPortfolioMode(mode: PortfolioMode): SpecPortfolioMode {
+  if (mode === "synthetic") return "Synthetic";
+  if (mode === "shadow") return "Shadow";
+  return "Live";
+}
+
+function migrateLegacyShieldRow(raw: unknown): unknown {
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    const obj = raw as Record<string, unknown>;
+    if (!("alarm" in obj) || !("alarmAckAt" in obj) || !("pushCount" in obj)) {
+      const status = typeof obj.status === "string" ? obj.status : "Green";
+      const alertCount = typeof obj.alertCount === "number" ? obj.alertCount : 0;
+      return {
+        ...obj,
+        alarm:
+          obj.alarm ??
+          (status === "Red" ? "Siren" : status === "Amber" ? "Banner" : "Silent"),
+        alarmAckAt: typeof obj.alarmAckAt === "number" ? obj.alarmAckAt : 0,
+        pushCount: typeof obj.pushCount === "number" ? obj.pushCount : alertCount,
+      };
+    }
+  }
+  return raw;
+}
+
 function jsonRes(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
     status,
@@ -397,7 +426,7 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
       .toArray();
 
     for (const row of rows) {
-      const parsed: unknown = JSON.parse(row.state_json);
+      const parsed: unknown = migrateLegacyShieldRow(JSON.parse(row.state_json));
       const validShield: Shield = await Effect.runPromise(decodeState(parsed));
       await Effect.runPromise(
         registry.hydrate(row.wallet, row.mint, row.epoch, validShield, row.session_uncertain === 1),
@@ -406,6 +435,64 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
 
     this.registryService = registry;
     return registry;
+  }
+
+  private async dispatchPushAlert(
+    wallet: string,
+    payload: {
+      readonly mint: string;
+      readonly symbol: string;
+      readonly status: Shield["status"];
+      readonly alarm: AlarmState;
+      readonly reason: string;
+      readonly isDrill?: boolean;
+      readonly isSimulated?: boolean;
+      readonly simMode?: "synthetic" | "shadow";
+    },
+  ): Promise<void> {
+    const baseWallet = wallet.replace(/^(?:sim:|drill:)/, "");
+    const row = this.ctx.storage.sql
+      .exec<{ push_token: string | null }>(
+        "SELECT push_token FROM watched_wallets WHERE wallet = ?",
+        baseWallet,
+      )
+      .toArray()[0];
+    const token = row?.push_token?.trim();
+    if (!token || !token.startsWith("ExponentPushToken[")) return;
+
+    const title =
+      payload.alarm === "Siren"
+        ? `🚨 EXIT0 RED SIREN: ${payload.symbol}`
+        : `⚠️ EXIT0 ${payload.status.toUpperCase()}: ${payload.symbol}`;
+    try {
+      await fetch("https://exp.host/--/api/v2/push/send", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          accept: "application/json",
+        },
+        body: JSON.stringify({
+          to: token,
+          priority: "high",
+          channelId: "exit0-critical-v2",
+          categoryId: "exit0-emergency",
+          sound: "exit0_siren.wav",
+          title,
+          body: payload.reason,
+          data: {
+            mint: payload.mint,
+            symbol: payload.symbol,
+            status: payload.status,
+            alarm: payload.alarm,
+            isDrill: Boolean(payload.isDrill),
+            isSimulated: Boolean(payload.isSimulated),
+            simMode: payload.simMode ?? "",
+          },
+        }),
+      });
+    } catch {
+      // Best-effort push delivery; never fail state persistence
+    }
   }
 
   private persistPosition(snap: PositionEpochSnapshot): void {
@@ -690,6 +777,7 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
     }
 
     let worstStatus: Shield["status"] = "Green";
+    let worstAlarm: AlarmState = "Silent";
     let worstRank = 0;
     let riskiestSymbol = isSim ? `${simTag} Portfolio` : "SOL";
     let riskiestMint: string | null = null;
@@ -698,6 +786,11 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
       : "Monitoring active";
 
     for (const pos of combined) {
+      if (pos.shield.alarm === "Siren") {
+        worstAlarm = "Siren";
+      } else if (pos.shield.alarm === "Banner" && worstAlarm === "Silent") {
+        worstAlarm = "Banner";
+      }
       const rank = STATUS_RANK[pos.shield.status] ?? 0;
       if (rank > worstRank) {
         worstRank = rank;
@@ -732,6 +825,7 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
     const nowSec = Math.floor(Date.now() / 1000);
     const summary = {
       status: worstStatus.toUpperCase() as "GREEN" | "AMBER" | "RED" | "EJECTING" | "EJECTED",
+      alarm: worstAlarm,
       pnl24hUsd: formatPnlLabel(delta24hUsd),
       totalValueUsd: Number(totalValueUsd.toFixed(2)),
       riskiestSymbol,
@@ -855,14 +949,32 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
               .send(wallet, mint, { type: "escalateRed", trigger: evalRes.trigger, now: nowSec }, monitor)
               .pipe(Effect.option),
           );
-          if (next._tag === "Some") this.persistPosition(next.value);
+          if (next._tag === "Some") {
+            this.persistPosition(next.value);
+            await this.dispatchPushAlert(wallet, {
+              mint,
+              symbol: mint.slice(0, 6),
+              status: next.value.shield.status,
+              alarm: next.value.shield.alarm,
+              reason: evalRes.reasons[0] ?? `Critical ${evalRes.trigger} detected — tap to Slide-to-Eject`,
+            });
+          }
         } else if (evalRes.severity === "Amber" && evalRes.trigger !== "NoTrigger") {
           const next = await Effect.runPromise(
             registry
               .send(wallet, mint, { type: "warn", trigger: evalRes.trigger, now: nowSec }, monitor)
               .pipe(Effect.option),
           );
-          if (next._tag === "Some") this.persistPosition(next.value);
+          if (next._tag === "Some") {
+            this.persistPosition(next.value);
+            await this.dispatchPushAlert(wallet, {
+              mint,
+              symbol: mint.slice(0, 6),
+              status: next.value.shield.status,
+              alarm: next.value.shield.alarm,
+              reason: evalRes.reasons[0] ?? `Warning ${evalRes.trigger} detected`,
+            });
+          }
         } else if (nextCleanTicks >= 3 && !evalRes.persistentRed && !wallet.startsWith("sim:")) {
           const next = await Effect.runPromise(
             registry
@@ -1555,6 +1667,9 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
             priceChange24h: h.price_change_24h,
             epoch: snap.epoch,
             status: snap.shield.status,
+            alarm: snap.shield.alarm,
+            alarmAckAt: snap.shield.alarmAckAt,
+            pushCount: snap.shield.pushCount,
             lastTrigger: snap.shield.lastTrigger,
             alertCount: snap.shield.alertCount,
             ejectTarget: snap.shield.ejectTarget,
@@ -1585,6 +1700,9 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
             priceChange24h: -42.5,
             epoch: d.epoch,
             status: d.shield.status,
+            alarm: d.shield.alarm,
+            alarmAckAt: d.shield.alarmAckAt,
+            pushCount: d.shield.pushCount,
             lastTrigger: d.shield.lastTrigger,
             alertCount: d.shield.alertCount,
             ejectTarget: d.shield.ejectTarget,
@@ -1604,6 +1722,18 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
         }
 
         positions.sort((a, b) => (STATUS_RANK[b.status] ?? 0) - (STATUS_RANK[a.status] ?? 0));
+        const sirenPos = positions.find((p) => p.alarm === "Siren") ?? null;
+        const activeSiren = sirenPos
+          ? {
+              mint: sirenPos.mint,
+              symbol: sirenPos.symbol,
+              reason: sirenPos.reasons[0] ?? `Critical ${sirenPos.lastTrigger} alert`,
+              isDrill: sirenPos.isDrill,
+              isSimulated: Boolean(sirenPos.isSimulated),
+              simMode: sirenPos.simMode,
+              pushCount: sirenPos.pushCount,
+            }
+          : null;
         const summary = await this.rebuildWalletSummary(wallet);
 
         return jsonRes({
@@ -1613,6 +1743,7 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
           seekerVerified: auth.seekerVerified,
           watchCap: auth.watchCap,
           summary,
+          activeSiren,
           positions,
           safeHarbors,
           attribution: ATTRIBUTION,
@@ -1962,7 +2093,7 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
         const auth = await this.requireAuth(request);
         if (auth instanceof Response) return auth;
         const { portfolioMode } = this.getWalletMode(auth.wallet);
-        if (portfolioMode === "live") {
+        if (!allowsThreatSimulation(toSpecPortfolioMode(portfolioMode))) {
           return jsonRes(
             { error: "Cannot simulate threats on a Live wallet — switch to Synthetic or Shadow mode" },
             400,
@@ -2004,10 +2135,62 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
           targetMint,
         );
         const summary = await this.rebuildWalletSummary(auth.wallet);
+        await this.dispatchPushAlert(auth.wallet, {
+          mint: targetMint,
+          symbol: targetMint.slice(0, 6),
+          status: next.shield.status,
+          alarm: next.shield.alarm,
+          reason: `${tag} Simulated ${severity === "Red" ? "48% primary LP drain" : "-24% 15m drawdown"} — tap Slide-to-Eject`,
+          isSimulated: true,
+          simMode: portfolioMode === "synthetic" ? "synthetic" : "shadow",
+        });
         return jsonRes({
           ok: true,
           mint: targetMint,
           status: next.shield.status,
+          alarm: next.shield.alarm,
+          summary,
+          attribution: ATTRIBUTION,
+        });
+      }
+
+      if (method === "POST" && path === "/v1/shield/ack") {
+        const auth = await this.requireAuth(request);
+        if (auth instanceof Response) return auth;
+        const body = (await request.json().catch(() => null)) as {
+          mint?: string;
+          isDrill?: boolean;
+          isSimulated?: boolean;
+        } | null;
+        if (!body?.mint || !isAddress(body.mint)) {
+          return jsonRes({ error: "Invalid mint address" }, 400);
+        }
+        const { portfolioMode } = this.getWalletMode(auth.wallet);
+        const isDrill = Boolean(body.isDrill);
+        const isPortfolioSim = !isDrill && (Boolean(body.isSimulated) || portfolioMode !== "live");
+        const keyWallet = isDrill
+          ? `drill:${auth.wallet}`
+          : isPortfolioSim
+            ? `sim:${auth.wallet}`
+            : auth.wallet;
+
+        const ackMint = body.mint;
+        const registry = await this.initRegistry();
+        const nowSec = Math.floor(Date.now() / 1000);
+        const owner = authenticateWalletOwner();
+        const acked = await Effect.runPromise(
+          registry
+            .send(keyWallet, ackMint, { type: "acknowledgeAlarm", now: nowSec }, owner)
+            .pipe(Effect.catch(() => registry.get(keyWallet, ackMint))),
+        );
+        this.persistPosition(acked);
+        const summary = await this.rebuildWalletSummary(auth.wallet);
+        return jsonRes({
+          ok: true,
+          mint: ackMint,
+          status: acked.shield.status,
+          alarm: acked.shield.alarm,
+          alarmAckAt: acked.shield.alarmAckAt,
           summary,
           attribution: ATTRIBUTION,
         });
@@ -2032,22 +2215,27 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
 
         const { portfolioMode } = this.getWalletMode(auth.wallet);
         const isDrill = Boolean(body.isDrill);
-        const isPortfolioSim = !isDrill && (Boolean(body.isSimulated) || portfolioMode !== "live");
+        const canBroadcast = allowsMainnetBroadcast(toSpecPortfolioMode(portfolioMode), isDrill);
+        const isPortfolioSim = !isDrill && (Boolean(body.isSimulated) || !canBroadcast);
         const isDrillSim = isDrill && (body.drillMode ?? "simulate") === "simulate";
 
         const outputMint =
           isDrillSim && target === "Usdc" ? SAFE_HARBOR_MINTS.Usdy : SAFE_HARBOR_MINTS[target];
         const inputMint = isDrillSim ? DRILL_SIM_INPUT_MINT : body.mint;
+        const outputMeta = SAFE_HARBOR_META[target];
+        const outputDecimals = isDrillSim && target === "Usdc" ? 6 : outputMeta.decimals;
 
         if (inputMint === outputMint) {
           return jsonRes({ error: "Input token is already the selected Safe Harbor" }, 400);
         }
 
         let amountRaw = DRILL_SIM_AMOUNT_RAW;
+        let inputDecimals = 6;
+        let inputSymbol = isDrillSim ? "USDC" : body.mint.slice(0, 6);
         if (isPortfolioSim) {
           const row = this.ctx.storage.sql
-            .exec<{ balance_raw: string }>(
-              "SELECT balance_raw FROM wallet_holdings WHERE wallet = ? AND mint = ?",
+            .exec<{ balance_raw: string; decimals: number; symbol: string }>(
+              "SELECT balance_raw, decimals, symbol FROM wallet_holdings WHERE wallet = ? AND mint = ?",
               `sim:${auth.wallet}`,
               body.mint,
             )
@@ -2056,12 +2244,25 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
             return jsonRes({ error: "Zero simulated balance for this token" }, 400);
           }
           amountRaw = row.balance_raw;
+          inputDecimals = row.decimals;
+          inputSymbol = row.symbol;
         } else if (!isDrillSim) {
           const liveBal = await getWalletTokenBalanceRaw(this.rpcUrl, auth.wallet, body.mint);
           if (liveBal <= 0n) {
             return jsonRes({ error: "Zero on-chain balance for this token" }, 400);
           }
           amountRaw = liveBal.toString();
+          const hRow = this.ctx.storage.sql
+            .exec<{ decimals: number; symbol: string }>(
+              "SELECT decimals, symbol FROM wallet_holdings WHERE wallet = ? AND mint = ?",
+              auth.wallet,
+              body.mint,
+            )
+            .toArray()[0];
+          if (hRow) {
+            inputDecimals = hRow.decimals;
+            inputSymbol = hRow.symbol;
+          }
         }
 
         const slippageBps = Math.max(50, Math.min(3000, Math.round(body.slippageBps ?? 1500)));
@@ -2075,6 +2276,10 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
           mint: body.mint,
           inputMint,
           outputMint,
+          inputSymbol,
+          outputSymbol: outputMeta.symbol,
+          inputDecimals,
+          outputDecimals,
           target,
           slippageBps,
           inAmount: quote.inAmount,
@@ -2106,10 +2311,11 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
 
         const { portfolioMode } = this.getWalletMode(auth.wallet);
         const isDrill = Boolean(body.isDrill);
-        const isPortfolioSim = !isDrill && (Boolean(body.isSimulated) || portfolioMode !== "live");
+        const canBroadcast = allowsMainnetBroadcast(toSpecPortfolioMode(portfolioMode), isDrill);
+        const isPortfolioSim = !isDrill && (Boolean(body.isSimulated) || !canBroadcast);
         const drillMode = body.drillMode ?? "simulate";
         const isDrillSim = isDrill && drillMode === "simulate";
-        const isAnySim = isDrillSim || isPortfolioSim;
+        const isAnySim = isDrillSim || isPortfolioSim || !canBroadcast;
         const keyWallet = isDrill
           ? `drill:${auth.wallet}`
           : isPortfolioSim
@@ -2515,6 +2721,14 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
         );
         this.persistPosition(red);
         const summary = await this.rebuildWalletSummary(auth.wallet);
+        await this.dispatchPushAlert(auth.wallet, {
+          mint,
+          symbol: "BONK",
+          status: red.shield.status,
+          alarm: red.shield.alarm,
+          reason: "[DRILL] Simulated 48% primary LP drain — tap to Slide-to-Eject",
+          isDrill: true,
+        });
 
         return jsonRes({
           ok: true,
@@ -2523,6 +2737,7 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
           mint,
           epoch: red.epoch,
           status: red.shield.status,
+          alarm: red.shield.alarm,
           alertCount: red.shield.alertCount,
           summary,
           attribution: ATTRIBUTION,
@@ -2570,6 +2785,9 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
           mint: snap.mint,
           epoch: snap.epoch,
           status: snap.shield.status,
+          alarm: snap.shield.alarm,
+          alarmAckAt: snap.shield.alarmAckAt,
+          pushCount: snap.shield.pushCount,
           alertCount: snap.shield.alertCount,
           ejectTarget: snap.shield.ejectTarget,
           sessionUncertain: snap.sessionUncertain,

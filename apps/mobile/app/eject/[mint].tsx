@@ -35,6 +35,26 @@ const SLIPPAGE_PRESETS: readonly { readonly bps: number; readonly label: string 
 
 const TRACK_MAX_X = 220
 
+const DEFAULT_OUTPUT_DECIMALS: Record<SafeHarborTarget, number> = {
+  Usdc: 6,
+  Usdy: 6,
+  Gldx: 8,
+  Xaut0: 6,
+}
+
+function formatTokenAmount(raw: string, decimals: number): string {
+  const num = Number(raw)
+  if (!Number.isFinite(num)) return raw
+  const ui = num / Math.pow(10, decimals)
+  if (ui >= 1000) {
+    return ui.toLocaleString(undefined, { maximumFractionDigits: 2 })
+  }
+  if (ui >= 1) {
+    return ui.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 4 })
+  }
+  return ui.toLocaleString(undefined, { maximumFractionDigits: 6 })
+}
+
 export default function EjectScreen() {
   const router = useRouter()
   const queryClient = useQueryClient()
@@ -284,12 +304,25 @@ export default function EjectScreen() {
           ) : quote ? (
             <>
               <View style={styles.rowBetween}>
-                <Text style={styles.kvKey}>Input Raw Amount</Text>
-                <Text style={styles.kvVal}>{quote.inAmount}</Text>
+                <Text style={styles.kvKey}>Selling (100%)</Text>
+                <Text style={styles.kvVal}>
+                  {formatTokenAmount(quote.inAmount, quote.inputDecimals ?? 6)}{' '}
+                  {quote.inputSymbol || params.symbol || ellipsify(mint, 4)}
+                </Text>
+              </View>
+              <View style={styles.rowBetween}>
+                <Text style={styles.kvKey}>Est. Received ({target.toUpperCase()})</Text>
+                <Text style={styles.kvVal}>
+                  {formatTokenAmount(quote.outAmount, quote.outputDecimals ?? DEFAULT_OUTPUT_DECIMALS[target])}{' '}
+                  {quote.outputSymbol || target.toUpperCase()}
+                </Text>
               </View>
               <View style={styles.rowBetween}>
                 <Text style={styles.kvKey}>Min Received ({target.toUpperCase()})</Text>
-                <Text style={styles.kvVal}>{quote.minOutAmount}</Text>
+                <Text style={styles.kvVal}>
+                  {formatTokenAmount(quote.minOutAmount, quote.outputDecimals ?? DEFAULT_OUTPUT_DECIMALS[target])}{' '}
+                  {quote.outputSymbol || target.toUpperCase()}
+                </Text>
               </View>
               <View style={styles.rowBetween}>
                 <Text style={styles.kvKey}>Price Impact</Text>

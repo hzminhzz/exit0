@@ -4,6 +4,8 @@ import {
   authenticateMonitor,
   authenticateSystem,
   authenticateWalletOwner,
+  allowsMainnetBroadcast,
+  allowsThreatSimulation,
   EXEMPT_BLUECHIP_MINTS,
   SAFE_HARBOR_MINTS,
   ShieldRegistry,
@@ -263,9 +265,110 @@ describe("Story: Emergency Slide-to-Eject to Safe Harbor", () => {
         monitor,
       );
       expect(drillAlert.shield.status).toBe("Red");
+      expect(drillAlert.shield.alarm).toBe("Siren");
       const realStillGreen = yield* registry.get(WALLET, MINT);
       expect(realStillGreen.shield.status).toBe("Green");
+      expect(realStillGreen.shield.alarm).toBe("Silent");
       expect(realStillGreen.epoch).toBe(2);
+    }).pipe(Effect.provide(ShieldRegistry.layer));
+
+    await Effect.runPromise(program);
+  });
+});
+
+// spec/index.md, "Story: Aggressive emergency alarm and safe simulation"
+describe("Story: Aggressive emergency alarm and safe simulation", () => {
+  it("arms Siren on RED, enforces WalletOwner ack without clearing RED, silences on eject, restores Banner on abort, and enforces portfolio execution safety laws", async () => {
+    expect(allowsThreatSimulation("Live")).toBe(false);
+    expect(allowsThreatSimulation("Synthetic")).toBe(true);
+    expect(allowsThreatSimulation("Shadow")).toBe(true);
+
+    expect(allowsMainnetBroadcast("Live", false)).toBe(true);
+    expect(allowsMainnetBroadcast("Live", true)).toBe(false);
+    expect(allowsMainnetBroadcast("Synthetic", false)).toBe(false);
+    expect(allowsMainnetBroadcast("Shadow", false)).toBe(false);
+
+    const program = Effect.gen(function* () {
+      const registry = yield* ShieldRegistry;
+      const monitor = authenticateMonitor();
+      const owner = authenticateWalletOwner();
+      const system = authenticateSystem();
+
+      const warned = yield* registry.send(
+        WALLET,
+        MINT,
+        { type: "warn", trigger: "Drawdown", now: DEC_2026_UNIX },
+        monitor,
+      );
+      expect(warned.shield.alarm).toBe("Banner");
+      expect(warned.shield.pushCount).toBe(1);
+
+      const red = yield* registry.send(
+        WALLET,
+        MINT,
+        { type: "escalateRed", trigger: "LpDrain", now: DEC_2026_UNIX + 5 },
+        monitor,
+      );
+      expect(red.shield.status).toBe("Red");
+      expect(red.shield.alarm).toBe("Siren");
+      expect(red.shield.pushCount).toBe(2);
+
+      const unauthorizedAck = yield* Effect.exit(
+        registry.receive(
+          WALLET,
+          MINT,
+          { type: "acknowledgeAlarm", now: DEC_2026_UNIX + 6 },
+          monitor,
+        ),
+      );
+      expect(Exit.isFailure(unauthorizedAck)).toBe(true);
+
+      const acked = yield* registry.send(
+        WALLET,
+        MINT,
+        { type: "acknowledgeAlarm", now: DEC_2026_UNIX + 7 },
+        owner,
+      );
+      expect(acked.shield.status).toBe("Red");
+      expect(acked.shield.alarm).toBe("Silent");
+      expect(acked.shield.alarmAckAt).toBe(DEC_2026_UNIX + 7);
+      expect(acked.shield.pushCount).toBe(2);
+
+      const doubleAck = yield* Effect.exit(
+        registry.send(WALLET, MINT, { type: "acknowledgeAlarm", now: DEC_2026_UNIX + 8 }, owner),
+      );
+      expect(Exit.isFailure(doubleAck)).toBe(true);
+
+      const reSiren = yield* registry.send(
+        WALLET,
+        MINT,
+        { type: "escalateRed", trigger: "AuthorityMutation", now: DEC_2026_UNIX + 9 },
+        monitor,
+      );
+      expect(reSiren.shield.alarm).toBe("Siren");
+      expect(reSiren.shield.pushCount).toBe(3);
+
+      const ejecting = yield* registry.send(
+        WALLET,
+        MINT,
+        {
+          type: "beginEject",
+          target: "Usdc",
+          quoteExpiresAt: DEC_2026_UNIX + 130,
+          now: DEC_2026_UNIX + 10,
+        },
+        owner,
+      );
+      expect(ejecting.shield.alarm).toBe("Silent");
+
+      const aborted = yield* registry.send(
+        WALLET,
+        MINT,
+        { type: "abortEject", now: DEC_2026_UNIX + 20 },
+        system,
+      );
+      expect(aborted.shield.status).toBe("Red");
+      expect(aborted.shield.alarm).toBe("Banner");
     }).pipe(Effect.provide(ShieldRegistry.layer));
 
     await Effect.runPromise(program);

@@ -9,8 +9,8 @@
         "e3b0c44298fc"
       ],
       "Domain / Shield position": [
-        "e16a34ff81bb",
-        "e3ea257beabe"
+        "fc5e93ee9dc1",
+        "4e5997c29458"
       ],
       "Domain / Cooldown window and simulator hints": [
         "85fb2e0669f4",
@@ -19,73 +19,101 @@
       "Domain / Valid threat and eject invariants": [
         "f45d0abaf40e",
         "fc745f3daed9",
-        "553d5367d415"
+        "f2ef1aca1ee0"
       ],
       "## Story: Monitor and escalate threats": [
         "1d610184f383"
       ],
       "Story: Monitor and escalate threats / A newly watched position starts GREEN with no alerts": [
         "e3b0c44298fc",
-        "4a4a941e21aa",
-        "553d5367d415"
+        "1d960f787558",
+        "f2ef1aca1ee0"
       ],
       "Story: Monitor and escalate threats / Warning triggers escalate GREEN or refresh AMBER subject to cooldown": [
         "1203071a562f",
-        "e4c9da3d2609",
-        "29354a0887d6"
+        "0f6ff62eaf88",
+        "a441881430c1"
       ],
       "Story: Monitor and escalate threats / Critical triggers escalate GREEN or AMBER immediately into RED, and respect cooldown inside RED": [
         "9f1aca969f23",
-        "149b5df6c25c",
-        "29354a0887d6"
+        "2b952c954b3c",
+        "a441881430c1"
       ],
       "Story: Monitor and escalate threats / Resolved positions can recover back to GREEN when risk clears": [
         "b8382a03d6b0",
-        "70c90f1f2e97",
-        "553d5367d415"
+        "9aac2f3b3d1a",
+        "f2ef1aca1ee0"
       ],
       "Story: Monitor and escalate threats / Repeat alerts on the same trigger within cooldown never re-fire without severity escalation": [
         "e3b0c44298fc",
         "3e3e00ccddd1",
-        "29354a0887d6"
+        "a441881430c1"
       ],
       "Story: Monitor and escalate threats / A position can reach RED alert state": [
         "e3b0c44298fc",
         "f8a3339e3728",
-        "553d5367d415"
+        "f2ef1aca1ee0"
       ],
       "## Story: Emergency Slide-to-Eject to Safe Harbor": [
         "188c5802f11e"
       ],
       "Story: Emergency Slide-to-Eject to Safe Harbor / Emergency eject starts only from AMBER or RED with a valid safe-harbor target and unexpired quote": [
         "3ac9a7858e75",
-        "58ea5f2a1e30",
-        "553d5367d415"
+        "e41455119777",
+        "f2ef1aca1ee0"
       ],
       "Story: Emergency Slide-to-Eject to Safe Harbor / Ejecting is never reachable directly from GREEN or EJECTED": [
         "e3b0c44298fc",
         "a4eb4253e152",
-        "553d5367d415"
+        "f2ef1aca1ee0"
       ],
       "Story: Emergency Slide-to-Eject to Safe Harbor / Confirmed wallet signature settles the position as EJECTED and mutes further alerts": [
         "d890efd165e4",
-        "3f76d30fce01",
-        "553d5367d415"
+        "43625c0c67c1",
+        "f2ef1aca1ee0"
       ],
       "Story: Emergency Slide-to-Eject to Safe Harbor / Cancelled or failed ejection deterministically reverts EJECTING to RED": [
         "f3a994b1c0d0",
-        "d394ef7ee6f5",
-        "553d5367d415"
+        "003fa5724558",
+        "f2ef1aca1ee0"
       ],
       "Story: Emergency Slide-to-Eject to Safe Harbor / Once EJECTED, the position stays terminal and never fires another alert": [
         "e3b0c44298fc",
-        "05d00872a341",
-        "553d5367d415"
+        "3c4f181ec48f",
+        "f2ef1aca1ee0"
       ],
       "Story: Emergency Slide-to-Eject to Safe Harbor / A position can reach EJECTING and settle as EJECTED": [
         "e3b0c44298fc",
         "38bbd6e3489f",
-        "553d5367d415"
+        "f2ef1aca1ee0"
+      ],
+      "## Story: Aggressive emergency alarm and safe simulation": [
+        "ef04731830bf"
+      ],
+      "Story: Aggressive emergency alarm and safe simulation / Alarm state stays consistent with threat status and push count matches emitted alerts": [
+        "2bb063f8d889",
+        "a005ee19fdbc",
+        "f2ef1aca1ee0"
+      ],
+      "Story: Aggressive emergency alarm and safe simulation / Wallet owner can silence an active Banner or Siren without clearing the underlying threat": [
+        "39056704db25",
+        "bd7948bbee25",
+        "f2ef1aca1ee0"
+      ],
+      "Story: Aggressive emergency alarm and safe simulation / Every new RED alert arms Siren and increments high-priority push dispatch": [
+        "e3b0c44298fc",
+        "46c588675f43",
+        "f2ef1aca1ee0"
+      ],
+      "Story: Aggressive emergency alarm and safe simulation / Siren and acknowledged RED states are reachable": [
+        "e3b0c44298fc",
+        "dae7984ac64b",
+        "f2ef1aca1ee0"
+      ],
+      "Story: Aggressive emergency alarm and safe simulation / Live wallets never accept simulated threats, and simulated or drill flows never broadcast Mainnet swaps": [
+        "8f559ce05e47",
+        "a34053138359",
+        "f2ef1aca1ee0"
       ]
     }
   },
