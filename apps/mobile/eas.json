@@ -9,6 +9,9 @@
       "distribution": "internal",
       "android": {
         "buildType": "apk"
+      },
+      "env": {
+        "EXPO_PUBLIC_EXIT0_API_URL": "https://exit0-api.minhvh-coding.workers.dev"
       }
     },
     "preview": {

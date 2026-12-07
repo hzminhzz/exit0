@@ -17,6 +17,7 @@ const ASSETLINKS_BYTES = new TextEncoder().encode(
         package_name: "com.exit0.app",
         sha256_cert_fingerprints: [
           "98:46:7E:C9:02:E0:60:08:B9:4A:14:48:25:17:E9:33:EC:96:52:95:74:62:53:16:F3:F0:5C:21:B0:D1:DB:E8",
+          "FA:C6:17:45:DC:09:03:78:6F:B9:ED:E6:2A:96:2B:39:9F:73:48:F0:BB:6F:89:9B:83:32:66:75:91:03:3B:9C",
         ],
       },
     },
