@@ -1,0 +1,28 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "exit0-api",
+  "main": "src/worker.ts",
+  "compatibility_date": "2026-12-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "COORDINATOR",
+        "class_name": "Exit0CoordinatorDO"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["Exit0CoordinatorDO"]
+    }
+  ],
+  "vars": {
+    "PUBLIC_API_ORIGIN": "https://exit0-api.minhvh-coding.workers.dev",
+    "JUPITER_API_BASE_URL": "https://lite-api.jup.ag",
+    "DAILY_CREDIT_CAP": "20000",
+    "SGT_DEV_ALLOWLIST": "",
+    "CORS_ORIGIN": "*"
+  }
+}

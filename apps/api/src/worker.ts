@@ -1,0 +1,83 @@
+import { Exit0CoordinatorDO, type WorkerEnv } from "./coordinator-do.ts";
+import { decodeFaviconBytes } from "./favicon-data.ts";
+
+export { Exit0CoordinatorDO };
+
+const FAVICON_BYTES = decodeFaviconBytes();
+
+const ASSETLINKS_BYTES = new TextEncoder().encode(
+  JSON.stringify([
+    {
+      relation: [
+        "delegate_permission/common.handle_all_urls",
+        "delegate_permission/common.get_login_creds",
+      ],
+      target: {
+        namespace: "android_app",
+        package_name: "com.exit0.app",
+        sha256_cert_fingerprints: [
+          "98:46:7E:C9:02:E0:60:08:B9:4A:14:48:25:17:E9:33:EC:96:52:95:74:62:53:16:F3:F0:5C:21:B0:D1:DB:E8",
+        ],
+      },
+    },
+  ]),
+);
+
+function withCors(response: Response, origin: string): Response {
+  const headers = new Headers(response.headers);
+  headers.set("access-control-allow-origin", origin || "*");
+  headers.set("access-control-allow-methods", "GET, POST, OPTIONS");
+  headers.set("access-control-allow-headers", "Content-Type, Authorization");
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+export default {
+  async fetch(request: Request, env: WorkerEnv): Promise<Response> {
+    const corsOrigin = env.CORS_ORIGIN || "*";
+
+    if (request.method === "OPTIONS") {
+      return withCors(new Response(null, { status: 204 }), corsOrigin);
+    }
+
+    const url = new URL(request.url);
+    if (url.pathname === "/favicon.ico" && (request.method === "GET" || request.method === "HEAD")) {
+      return withCors(
+        new Response(request.method === "HEAD" ? null : FAVICON_BYTES, {
+          status: 200,
+          headers: {
+            "content-type": "image/png",
+            "content-length": String(FAVICON_BYTES.byteLength),
+            "cache-control": "public, max-age=86400",
+          },
+        }),
+        corsOrigin,
+      );
+    }
+
+    if (
+      url.pathname === "/.well-known/assetlinks.json" &&
+      (request.method === "GET" || request.method === "HEAD")
+    ) {
+      return withCors(
+        new Response(request.method === "HEAD" ? null : ASSETLINKS_BYTES, {
+          status: 200,
+          headers: {
+            "content-type": "application/json",
+            "content-length": String(ASSETLINKS_BYTES.byteLength),
+            "cache-control": "public, max-age=300",
+          },
+        }),
+        corsOrigin,
+      );
+    }
+
+    const id = env.COORDINATOR.idFromName("global");
+    const stub = env.COORDINATOR.get(id);
+    const response = await stub.fetch(request);
+    return withCors(response, corsOrigin);
+  },
+} satisfies ExportedHandler<WorkerEnv>;

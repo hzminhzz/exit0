@@ -1,0 +1,10 @@
+/android
+/ios
+.expo/
+*.apk
+*.aab
+*.log
+.env
+.env.local
+.env.*.local
+coverage/

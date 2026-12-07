@@ -1,0 +1,12 @@
+{
+  "name": "exit0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "check:machine": "pnpm --filter @exit0/shield-machine check",
+    "gen:machine": "pnpm --filter @exit0/shield-machine gen",
+    "dev:api": "pnpm --filter @exit0/api dev",
+    "typecheck:api": "pnpm --filter @exit0/api typecheck",
+    "test:api": "pnpm --filter @exit0/api test"
+  }
+}

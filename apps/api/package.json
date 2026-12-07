@@ -1,0 +1,36 @@
+{
+  "name": "@exit0/api",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=26"
+  },
+  "scripts": {
+    "dev": "node --watch src/server.ts",
+    "dev:cf": "wrangler dev",
+    "start": "node src/server.ts",
+    "typecheck": "tsc --noEmit",
+    "typecheck:worker": "tsc --noEmit -p tsconfig.worker.json",
+    "deploy:dry-run": "wrangler deploy --dry-run",
+    "deploy:cf": "wrangler deploy",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@effect/platform-node": "4.1.1",
+    "@exit0/shield-machine": "workspace:*",
+    "@solana-mobile/skr-genesis-token": "^1.0.1",
+    "@solana-program/token-2022": "^0.20.2",
+    "@solana/kit": "^8.4.0",
+    "@solana/wallet-standard-util": "^1.2.0",
+    "effect": "4.1.1"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261203.1",
+    "@effect/vitest": "4.1.1",
+    "@types/node": "^26.6.6",
+    "typescript": "6.0.3",
+    "vitest": "5.1.0",
+    "wrangler": "^4.171.0"
+  }
+}

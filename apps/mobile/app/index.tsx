@@ -1,0 +1,576 @@
+import { SeekerConnectButton } from '@solana-mobile/seeker-connect-react-native'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useRouter } from 'expo-router'
+import React, { useEffect, useRef, useState } from 'react'
+import {
+  ActivityIndicator,
+  Pressable,
+  RefreshControl,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TextInput,
+  View,
+} from 'react-native'
+import { SafeAreaView } from 'react-native-safe-area-context'
+import { useSeekerWallet } from '@/components/seeker-wallet-provider'
+import {
+  authenticateWithWallet,
+  clearSession,
+  fetchWalletPositions,
+  loadSavedSession,
+  registerWatch,
+  resetFireDrill,
+  triggerFireDrill,
+  type Exit0Session,
+  type PositionShieldItem,
+} from '@/lib/api'
+import { fireLocalThreatNotification } from '@/lib/notifications'
+import { parseShareTarget } from '@/lib/share-parser'
+import { syncAndroidWidget } from '@/lib/widget-sync'
+import { ellipsify } from '@/utils/ellipsify'
+import { formatError } from '@/utils/format-error'
+
+const STATUS_COLORS: Record<string, { bg: string; text: string; border: string }> = {
+  GREEN: { bg: '#064E3B', text: '#34D399', border: '#059669' },
+  Green: { bg: '#064E3B', text: '#34D399', border: '#059669' },
+  AMBER: { bg: '#78350F', text: '#FBBF24', border: '#D97706' },
+  Amber: { bg: '#78350F', text: '#FBBF24', border: '#D97706' },
+  RED: { bg: '#7F1D1D', text: '#F87171', border: '#DC2626' },
+  Red: { bg: '#7F1D1D', text: '#F87171', border: '#DC2626' },
+  EJECTING: { bg: '#7F1D1D', text: '#FCA5A5', border: '#EF4444' },
+  Ejecting: { bg: '#7F1D1D', text: '#FCA5A5', border: '#EF4444' },
+  EJECTED: { bg: '#1E293B', text: '#94A3B8', border: '#475569' },
+  Ejected: { bg: '#1E293B', text: '#94A3B8', border: '#475569' },
+}
+
+export default function ShieldHomeScreen() {
+  const router = useRouter()
+  const queryClient = useQueryClient()
+  const { account, connect, disconnect, signIn, signMessages } = useSeekerWallet()
+
+  const [session, setSession] = useState<Exit0Session | null>(null)
+  const [busyMessage, setBusyMessage] = useState<string | null>(null)
+  const [errorMsg, setErrorMsg] = useState<string | null>(null)
+  const [scanInput, setScanInput] = useState('')
+  const seenAlertsRef = useRef<Map<string, number>>(new Map())
+
+  useEffect(() => {
+    void loadSavedSession().then((saved) => {
+      if (saved && account && saved.wallet === account.address.toString()) {
+        setSession(saved)
+      } else if (!account) {
+        setSession(null)
+      }
+    })
+  }, [account])
+
+  const positionsQuery = useQuery({
+    queryKey: ['wallet-positions', session?.wallet],
+    enabled: Boolean(session?.token && session?.wallet),
+    refetchInterval: 4000,
+    queryFn: () => fetchWalletPositions(session!.token, session!.wallet),
+  })
+
+  useEffect(() => {
+    const data = positionsQuery.data
+    if (!data) return
+    void syncAndroidWidget(data.summary)
+
+    for (const pos of data.positions) {
+      const key = `${pos.isDrill ? 'drill:' : ''}${pos.mint}:${pos.epoch}`
+      const prevCount = seenAlertsRef.current.get(key) ?? 0
+      if ((pos.status === 'Red' || pos.status === 'Amber') && pos.alertCount > prevCount) {
+        seenAlertsRef.current.set(key, pos.alertCount)
+        void fireLocalThreatNotification({
+          title: pos.isDrill ? `[DRILL] RED ALERT: ${pos.symbol}` : `Exit0 ${pos.status.toUpperCase()}: ${pos.symbol}`,
+          body: pos.reasons[0] || `Trigger: ${pos.lastTrigger}. Tap to Slide-to-Eject.`,
+          mint: pos.mint,
+          isDrill: pos.isDrill,
+        })
+      }
+    }
+  }, [positionsQuery.data])
+
+  async function handleConnect() {
+    setErrorMsg(null)
+    try {
+      await connect()
+    } catch (err) {
+      const msg = formatError(err)
+      if (!msg.toLowerCase().includes('cancel')) {
+        setErrorMsg(msg)
+      }
+    }
+  }
+
+  async function handleVerifyShield() {
+    if (!account) return
+    setErrorMsg(null)
+    setBusyMessage('Verifying wallet ownership & Seeker tier...')
+    try {
+      const nextSession = await authenticateWithWallet({
+        walletAddress: account.address.toString(),
+        signIn,
+        signMessages,
+      })
+      setBusyMessage('Syncing CoinGecko holdings & Token-2022 audit...')
+      const watchRes = await registerWatch(nextSession.token)
+      await syncAndroidWidget(watchRes.summary)
+      setSession(nextSession)
+      await queryClient.invalidateQueries({ queryKey: ['wallet-positions', nextSession.wallet] })
+    } catch (err) {
+      const msg = formatError(err)
+      if (!msg.toLowerCase().includes('cancel')) {
+        setErrorMsg(msg)
+      }
+    } finally {
+      setBusyMessage(null)
+    }
+  }
+
+  async function handleDisconnect() {
+    setErrorMsg(null)
+    await clearSession()
+    setSession(null)
+    await disconnect()
+  }
+
+  async function handleFireDrill() {
+    if (!session) return
+    setErrorMsg(null)
+    setBusyMessage('Triggering [DRILL] LP drain alert...')
+    try {
+      const drill = await triggerFireDrill(session.token, 'simulate')
+      await syncAndroidWidget(drill.summary)
+      await fireLocalThreatNotification({
+        title: '[DRILL] RED ALERT: BONK',
+        body: 'Simulated 48% LP drain — tap to Slide-to-Eject to Safe Harbor',
+        mint: drill.mint,
+        isDrill: true,
+      })
+      await queryClient.invalidateQueries({ queryKey: ['wallet-positions', session.wallet] })
+      router.push({
+        pathname: '/eject/[mint]',
+        params: { mint: drill.mint, drill: '1', status: 'Red' },
+      })
+    } catch (err) {
+      setErrorMsg(formatError(err))
+    } finally {
+      setBusyMessage(null)
+    }
+  }
+
+  async function handleResetDrill() {
+    if (!session) return
+    setErrorMsg(null)
+    setBusyMessage('Resetting Fire Drill...')
+    try {
+      const res = await resetFireDrill(session.token)
+      await syncAndroidWidget(res.summary)
+      await queryClient.invalidateQueries({ queryKey: ['wallet-positions', session.wallet] })
+    } catch (err) {
+      setErrorMsg(formatError(err))
+    } finally {
+      setBusyMessage(null)
+    }
+  }
+
+  function handleManualScan() {
+    setErrorMsg(null)
+    const parsed = parseShareTarget(scanInput)
+    if (!parsed) {
+      setErrorMsg(
+        'Paste a valid Solana mint address or Pump.fun / Dexscreener / Birdeye / Solscan / Jupiter / GeckoTerminal URL.',
+      )
+      return
+    }
+    setScanInput('')
+    router.push({
+      pathname: '/scan/[mint]',
+      params: {
+        mint: parsed.address,
+        pool: parsed.isPoolHint ? '1' : '0',
+        source: parsed.source,
+      },
+    })
+  }
+
+  function handlePositionPress(pos: PositionShieldItem) {
+    if (pos.status === 'Red' || pos.status === 'Amber' || pos.status === 'Ejecting') {
+      router.push({
+        pathname: '/eject/[mint]',
+        params: {
+          mint: pos.mint,
+          drill: pos.isDrill ? '1' : '0',
+          status: pos.status,
+          symbol: pos.symbol,
+        },
+      })
+      return
+    }
+    router.push({
+      pathname: '/scan/[mint]',
+      params: { mint: pos.mint, pool: '0', source: 'portfolio' },
+    })
+  }
+
+  const summary = positionsQuery.data?.summary
+  const heroPalette = STATUS_COLORS[summary?.status ?? 'GREEN'] ?? STATUS_COLORS.GREEN
+  const hasActiveDrill = Boolean(positionsQuery.data?.positions.some((p) => p.isDrill))
+
+  return (
+    <SafeAreaView style={styles.screen}>
+      <ScrollView
+        contentContainerStyle={styles.scroll}
+        refreshControl={
+          <RefreshControl
+            refreshing={positionsQuery.isFetching && !busyMessage}
+            onRefresh={() => {
+              if (session) {
+                void registerWatch(session.token).then(() => positionsQuery.refetch())
+              }
+            }}
+            tintColor="#34D399"
+          />
+        }
+      >
+        <View style={styles.header}>
+          <View>
+            <Text style={styles.brand}>EXIT0</Text>
+            <Text style={styles.subtitle}>Solana Mobile Emergency Wallet Shield</Text>
+          </View>
+          {session?.seekerVerified ? (
+            <View style={styles.seekerBadge}>
+              <Text style={styles.seekerBadgeText}>VERIFIED SEEKER</Text>
+            </View>
+          ) : null}
+        </View>
+
+        {!account ? (
+          <View style={styles.card}>
+            <Text style={styles.cardTitle}>Arm Wallet Shield</Text>
+            <Text style={styles.cardBody}>
+              Connect your Solana wallet to monitor long-tail holdings for LP drains, Token-2022 traps, and emergency
+              Slide-to-Eject into Safe Harbors.
+            </Text>
+            <SeekerConnectButton onPress={handleConnect} style={{ height: 56 }} theme="dark" />
+          </View>
+        ) : !session ? (
+          <View style={styles.card}>
+            <Text style={styles.cardTitle}>Wallet Connected</Text>
+            <Text style={styles.mono}>{ellipsify(account.address.toString(), 8)}</Text>
+            <Text style={styles.cardBody}>
+              Sign a single-use verification message (zero gas, zero spend) to activate your Wallet Shield and check
+              Seeker Genesis Token status.
+            </Text>
+            <Pressable
+              testID="verify-wallet-shield-btn"
+              style={styles.primaryBtn}
+              onPress={handleVerifyShield}
+              disabled={Boolean(busyMessage)}
+            >
+              <Text style={styles.primaryBtnText}>{busyMessage ? 'VERIFYING...' : 'VERIFY & ARM WALLET SHIELD'}</Text>
+            </Pressable>
+            <Pressable style={styles.ghostBtn} onPress={handleDisconnect}>
+              <Text style={styles.ghostBtnText}>Disconnect</Text>
+            </Pressable>
+          </View>
+        ) : (
+          <>
+            <View style={[styles.heroCard, { borderColor: heroPalette.border }]}>
+              <View style={styles.heroTopRow}>
+                <View style={[styles.statusPill, { backgroundColor: heroPalette.bg }]}>
+                  <Text style={[styles.statusPillText, { color: heroPalette.text }]}>
+                    SHIELD: {summary?.status ?? 'GREEN'}
+                  </Text>
+                </View>
+                <Text style={styles.monoSmall}>{ellipsify(session.wallet, 6)}</Text>
+              </View>
+
+              <Text style={styles.heroValue}>
+                $
+                {(summary?.totalValueUsd ?? 0).toLocaleString(undefined, {
+                  minimumFractionDigits: 2,
+                  maximumFractionDigits: 2,
+                })}
+              </Text>
+              <Text style={styles.heroPnl}>{summary?.pnl24hUsd ?? '+$0.00 (24h)'}</Text>
+              <Text style={styles.heroDetail}>
+                Watch: {summary?.riskiestSymbol ?? 'SOL'} — {summary?.riskiestDetail ?? 'Monitoring active'}
+              </Text>
+
+              <View style={styles.metaRow}>
+                <Text style={styles.metaText}>
+                  Watched: {positionsQuery.data?.positions.filter((p) => !p.isDrill).length ?? 0} / {session.watchCap}
+                </Text>
+                <Pressable onPress={handleDisconnect}>
+                  <Text style={styles.disconnectText}>Disconnect</Text>
+                </Pressable>
+              </View>
+            </View>
+
+            <View style={styles.actionRow}>
+              <Pressable
+                testID="run-fire-drill-btn"
+                style={styles.drillBtn}
+                onPress={handleFireDrill}
+                disabled={Boolean(busyMessage)}
+              >
+                <Text style={styles.drillBtnText}>RUN FIRE DRILL</Text>
+              </Pressable>
+              {hasActiveDrill ? (
+                <Pressable
+                  testID="reset-fire-drill-btn"
+                  style={styles.ghostBtnInline}
+                  onPress={handleResetDrill}
+                  disabled={Boolean(busyMessage)}
+                >
+                  <Text style={styles.ghostBtnText}>Reset Drill</Text>
+                </Pressable>
+              ) : null}
+            </View>
+
+            <View style={styles.sectionHeader}>
+              <Text style={styles.sectionTitle}>Position Shields</Text>
+              <Text style={styles.sectionMeta}>Auto-refresh 4s</Text>
+            </View>
+
+            {positionsQuery.isLoading ? (
+              <ActivityIndicator color="#34D399" style={{ marginVertical: 16 }} />
+            ) : (positionsQuery.data?.positions.length ?? 0) === 0 ? (
+              <View style={styles.card}>
+                <Text style={styles.cardBody}>
+                  No risky long-tail holdings &gt;= $1 detected. Blue-chips (SOL, USDC, PYUSD, LSTs) are allowlisted.
+                  Tap RUN FIRE DRILL to test the full RED emergency Slide-to-Eject flow.
+                </Text>
+              </View>
+            ) : (
+              positionsQuery.data?.positions.map((pos) => {
+                const pal = STATUS_COLORS[pos.status] ?? STATUS_COLORS.Green
+                return (
+                  <Pressable
+                    key={`${pos.isDrill ? 'drill' : 'real'}:${pos.mint}:${pos.epoch}`}
+                    style={[styles.posCard, { borderColor: pal.border }]}
+                    onPress={() => handlePositionPress(pos)}
+                  >
+                    <View style={styles.posRow}>
+                      <View style={{ flex: 1 }}>
+                        <Text style={styles.posSymbol}>{pos.isDrill ? `[DRILL] ${pos.symbol}` : pos.symbol}</Text>
+                        <Text style={styles.posSub}>
+                          ${pos.valueUsd.toFixed(2)} • Epoch {pos.epoch}
+                        </Text>
+                      </View>
+                      <View style={[styles.statusPill, { backgroundColor: pal.bg }]}>
+                        <Text style={[styles.statusPillText, { color: pal.text }]}>{pos.status.toUpperCase()}</Text>
+                      </View>
+                    </View>
+                    {pos.reasons[0] ? <Text style={styles.posReason}>{pos.reasons[0]}</Text> : null}
+                    {pos.status === 'Red' || pos.status === 'Amber' ? (
+                      <Text style={styles.posCta}>Tap to Emergency Slide-to-Eject →</Text>
+                    ) : null}
+                  </Pressable>
+                )
+              })
+            )}
+
+            {(positionsQuery.data?.safeHarbors.length ?? 0) > 0 ? (
+              <View style={styles.card}>
+                <Text style={styles.cardTitle}>Allowlisted Safe Harbors &amp; Blue-Chips</Text>
+                {positionsQuery.data?.safeHarbors.map((h) => (
+                  <View key={h.mint} style={styles.harborRow}>
+                    <Text style={styles.harborSymbol}>{h.symbol}</Text>
+                    <Text style={styles.harborVal}>
+                      {h.balance_ui.toFixed(4)} • ${h.value_usd.toFixed(2)}
+                    </Text>
+                  </View>
+                ))}
+              </View>
+            ) : null}
+          </>
+        )}
+
+        <View style={styles.card}>
+          <Text style={styles.cardTitle}>Token Scan (Share-to-Scan)</Text>
+          <Text style={styles.cardBody}>
+            Paste any Solana mint or share a link from Pump.fun, Dexscreener, Birdeye, Solscan, Jupiter, or
+            GeckoTerminal.
+          </Text>
+          <TextInput
+            testID="scan-input"
+            style={styles.input}
+            placeholder="Mint address or DEX URL..."
+            placeholderTextColor="#64748B"
+            value={scanInput}
+            onChangeText={setScanInput}
+            autoCapitalize="none"
+            autoCorrect={false}
+          />
+          <Pressable testID="scan-submit-btn" style={styles.secondaryBtn} onPress={handleManualScan}>
+            <Text style={styles.secondaryBtnText}>SCAN TOKEN</Text>
+          </Pressable>
+        </View>
+
+        {busyMessage ? (
+          <View style={styles.bannerInfo}>
+            <ActivityIndicator color="#38BDF8" size="small" />
+            <Text style={styles.bannerInfoText}>{busyMessage}</Text>
+          </View>
+        ) : null}
+
+        {errorMsg ? (
+          <View style={styles.bannerError}>
+            <Text style={styles.bannerErrorText}>{errorMsg}</Text>
+          </View>
+        ) : null}
+
+        <View style={styles.footer}>
+          <Text style={styles.attribution}>Data by CoinGecko API</Text>
+          <Text style={styles.disclaimer}>Exit0 computed risk signal — not a CoinGecko field</Text>
+        </View>
+      </ScrollView>
+    </SafeAreaView>
+  )
+}
+
+const styles = StyleSheet.create({
+  screen: { flex: 1, backgroundColor: '#090D16' },
+  scroll: { padding: 16, gap: 14, paddingBottom: 32 },
+  header: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
+  brand: { fontSize: 28, fontWeight: '900', color: '#F8FAFC', letterSpacing: 1.5 },
+  subtitle: { fontSize: 12, color: '#94A3B8', marginTop: 2 },
+  seekerBadge: {
+    backgroundColor: '#1E3A8A',
+    borderColor: '#3B82F6',
+    borderWidth: 1,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 999,
+  },
+  seekerBadgeText: { color: '#93C5FD', fontSize: 10, fontWeight: '800' },
+  card: {
+    backgroundColor: '#111827',
+    borderRadius: 16,
+    padding: 16,
+    borderWidth: 1,
+    borderColor: '#1F2937',
+    gap: 10,
+  },
+  heroCard: {
+    backgroundColor: '#111827',
+    borderRadius: 18,
+    padding: 18,
+    borderWidth: 1.5,
+    gap: 8,
+  },
+  heroTopRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
+  heroValue: { fontSize: 32, fontWeight: '800', color: '#F8FAFC', marginTop: 4 },
+  heroPnl: { fontSize: 15, fontWeight: '700', color: '#CBD5E1' },
+  heroDetail: { fontSize: 13, color: '#94A3B8' },
+  metaRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginTop: 6,
+    paddingTop: 10,
+    borderTopWidth: 1,
+    borderTopColor: '#1F2937',
+  },
+  metaText: { color: '#94A3B8', fontSize: 12 },
+  disconnectText: { color: '#F87171', fontSize: 12, fontWeight: '700' },
+  statusPill: { paddingHorizontal: 10, paddingVertical: 4, borderRadius: 8 },
+  statusPillText: { fontSize: 11, fontWeight: '800', letterSpacing: 0.5 },
+  cardTitle: { fontSize: 16, fontWeight: '700', color: '#F8FAFC' },
+  cardBody: { fontSize: 13, color: '#94A3B8', lineHeight: 19 },
+  mono: { fontSize: 14, color: '#E2E8F0', fontWeight: '600' },
+  monoSmall: { fontSize: 12, color: '#94A3B8' },
+  primaryBtn: {
+    backgroundColor: '#10B981',
+    paddingVertical: 14,
+    borderRadius: 12,
+    alignItems: 'center',
+  },
+  primaryBtnText: { color: '#022C22', fontWeight: '800', fontSize: 14 },
+  secondaryBtn: {
+    backgroundColor: '#1E293B',
+    borderColor: '#334155',
+    borderWidth: 1,
+    paddingVertical: 12,
+    borderRadius: 10,
+    alignItems: 'center',
+  },
+  secondaryBtnText: { color: '#F8FAFC', fontWeight: '700', fontSize: 13 },
+  actionRow: { flexDirection: 'row', gap: 10 },
+  drillBtn: {
+    flex: 1,
+    backgroundColor: '#991B1B',
+    borderColor: '#EF4444',
+    borderWidth: 1,
+    paddingVertical: 13,
+    borderRadius: 12,
+    alignItems: 'center',
+  },
+  drillBtnText: { color: '#FEE2E2', fontWeight: '800', fontSize: 13, letterSpacing: 0.5 },
+  ghostBtn: { paddingVertical: 10, alignItems: 'center' },
+  ghostBtnInline: {
+    paddingHorizontal: 14,
+    justifyContent: 'center',
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: '#334155',
+  },
+  ghostBtnText: { color: '#94A3B8', fontSize: 13, fontWeight: '600' },
+  sectionHeader: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
+  sectionTitle: { fontSize: 16, fontWeight: '700', color: '#F8FAFC' },
+  sectionMeta: { fontSize: 11, color: '#64748B' },
+  posCard: {
+    backgroundColor: '#111827',
+    borderRadius: 14,
+    padding: 14,
+    borderWidth: 1,
+    gap: 6,
+  },
+  posRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  posSymbol: { fontSize: 16, fontWeight: '800', color: '#F8FAFC' },
+  posSub: { fontSize: 12, color: '#94A3B8', marginTop: 2 },
+  posReason: { fontSize: 12, color: '#FCA5A5' },
+  posCta: { fontSize: 12, color: '#F87171', fontWeight: '700', marginTop: 2 },
+  harborRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    paddingVertical: 4,
+    borderTopWidth: 1,
+    borderTopColor: '#1F2937',
+  },
+  harborSymbol: { color: '#34D399', fontSize: 13, fontWeight: '700' },
+  harborVal: { color: '#E2E8F0', fontSize: 13, fontWeight: '600' },
+  input: {
+    backgroundColor: '#090D16',
+    borderColor: '#334155',
+    borderWidth: 1,
+    borderRadius: 10,
+    color: '#F8FAFC',
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    fontSize: 13,
+  },
+  bannerInfo: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    backgroundColor: '#0C4A6E',
+    padding: 12,
+    borderRadius: 12,
+  },
+  bannerInfoText: { color: '#BAE6FD', fontSize: 13, flex: 1 },
+  bannerError: {
+    backgroundColor: '#7F1D1D',
+    padding: 12,
+    borderRadius: 12,
+  },
+  bannerErrorText: { color: '#FECACA', fontSize: 13 },
+  footer: { alignItems: 'center', marginTop: 8, gap: 4 },
+  attribution: { color: '#94A3B8', fontSize: 12, fontWeight: '600' },
+  disclaimer: { color: '#64748B', fontSize: 11, textAlign: 'center' },
+})

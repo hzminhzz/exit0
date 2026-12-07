@@ -1,0 +1,9 @@
+packages:
+  - packages/*
+  - apps/api
+
+allowBuilds:
+  protobufjs: false
+  dprint: false
+  workerd: true
+  esbuild: true
