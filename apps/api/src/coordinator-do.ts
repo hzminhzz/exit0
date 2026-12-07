@@ -74,8 +74,8 @@ const DRILL_SIM_INPUT_MINT = SAFE_HARBOR_MINTS.Usdc;
 const DRILL_SIM_AMOUNT_RAW = "1000000";
 const MIN_WATCH_USD = 0.1;
 const MAX_GLOBAL_WS_MINTS = 10;
-const FOREGROUND_IDLE_MS = 300_000;
-const TRIAGE_WS_TTL_MS = 900_000;
+const FOREGROUND_IDLE_MS = 120_000;
+const TRIAGE_WS_TTL_MS = 120_000;
 const QUOTE_LOCK_TTL_SECS = 120;
 
 export type PortfolioMode = "live" | "synthetic" | "shadow";
@@ -524,7 +524,8 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
 
     const quoteRows = this.ctx.storage.sql
       .exec<{ min_exp: number | null }>(
-        "SELECT MIN(quote_expires_at) AS min_exp FROM shield_positions WHERE quote_expires_at > 0",
+        `SELECT MIN(quote_expires_at) AS min_exp FROM shield_positions
+         WHERE quote_expires_at > 0 AND state_json LIKE '%"status":"Ejecting"%'`,
       )
       .toArray();
     const minQuoteExpMs =
@@ -851,15 +852,49 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
     return summary;
   }
 
+  private hasActiveForeground(nowMs: number): boolean {
+    const row = this.ctx.storage.sql
+      .exec<{ cnt: number }>(
+        "SELECT COUNT(*) AS cnt FROM watched_wallets WHERE active_foreground_until > ?",
+        nowMs,
+      )
+      .one();
+    return row.cnt > 0;
+  }
+
+  private getMonitorableMints(nowMs: number): string[] {
+    const rows = this.ctx.storage.sql
+      .exec<{ mint: string }>(
+        `SELECT DISTINCT mint FROM wallet_holdings
+         WHERE is_exempt = 0
+           AND balance_ui > 0
+           AND (
+             wallet IN (SELECT wallet FROM watched_wallets WHERE COALESCE(portfolio_mode, 'live') = 'live')
+             OR wallet IN (SELECT 'sim:' || wallet FROM watched_wallets WHERE COALESCE(portfolio_mode, 'live') != 'live' AND active_foreground_until > ?)
+           )`,
+        nowMs,
+      )
+      .toArray();
+    return rows.map((r) => r.mint);
+  }
+
+  private async rearmAlarmsIfSleeping(nowMs: number): Promise<void> {
+    this.ctx.storage.sql.exec(
+      `UPDATE alarm_schedule
+       SET next_rest_at = CASE WHEN next_rest_at = 0 THEN ? ELSE next_rest_at END,
+           next_rpc_at = CASE WHEN next_rpc_at = 0 THEN ? ELSE next_rpc_at END
+       WHERE id = 1`,
+      nowMs + 30_000,
+      nowMs + 300_000,
+    );
+    await this.scheduleNextAlarm();
+  }
+
   private async runBaselineRestSweep(): Promise<void> {
     const apiKey = this.env.COINGECKO_API_KEY;
     if (!apiKey) return;
-    const mintRows = this.ctx.storage.sql
-      .exec<{ mint: string }>(
-        "SELECT DISTINCT mint FROM wallet_holdings WHERE is_exempt = 0",
-      )
-      .toArray();
-    const mints = mintRows.map((r) => r.mint);
+    const nowMs = Date.now();
+    const mints = this.getMonitorableMints(nowMs);
     if (mints.length === 0) return;
 
     const prices = await fetchSimpleTokenPrices(apiKey, this.ctx.storage.sql, this.creditCap, mints);
@@ -933,13 +968,18 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
         mint,
       );
 
-      if (evalRes.severity === "Amber" || evalRes.severity === "Red") {
-        escalateMints.push(mint);
-        if (existing?.pool_address) escalatePools.push(existing.pool_address);
-      }
-
       const wallets = this.ctx.storage.sql
-        .exec<{ wallet: string }>("SELECT wallet FROM wallet_holdings WHERE mint = ?", mint)
+        .exec<{ wallet: string }>(
+          `SELECT wallet FROM wallet_holdings
+           WHERE mint = ?
+             AND balance_ui > 0
+             AND (
+               wallet IN (SELECT wallet FROM watched_wallets WHERE COALESCE(portfolio_mode, 'live') = 'live')
+               OR wallet IN (SELECT 'sim:' || wallet FROM watched_wallets WHERE COALESCE(portfolio_mode, 'live') != 'live' AND active_foreground_until > ?)
+             )`,
+          mint,
+          nowMs,
+        )
         .toArray();
 
       for (const { wallet } of wallets) {
@@ -951,6 +991,10 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
           );
           if (next._tag === "Some") {
             this.persistPosition(next.value);
+            if (!wallet.startsWith("sim:")) {
+              escalateMints.push(mint);
+              if (existing?.pool_address) escalatePools.push(existing.pool_address);
+            }
             await this.dispatchPushAlert(wallet, {
               mint,
               symbol: mint.slice(0, 6),
@@ -967,6 +1011,10 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
           );
           if (next._tag === "Some") {
             this.persistPosition(next.value);
+            if (!wallet.startsWith("sim:")) {
+              escalateMints.push(mint);
+              if (existing?.pool_address) escalatePools.push(existing.pool_address);
+            }
             await this.dispatchPushAlert(wallet, {
               mint,
               symbol: mint.slice(0, 6),
@@ -987,7 +1035,9 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
     }
 
     if (escalateMints.length > 0) {
-      await this.ensureOnDemandCoinGeckoWs(escalateMints, escalatePools, TRIAGE_WS_TTL_MS);
+      const uniqueMints = Array.from(new Set(escalateMints));
+      const uniquePools = Array.from(new Set(escalatePools));
+      await this.ensureOnDemandCoinGeckoWs(uniqueMints, uniquePools, TRIAGE_WS_TTL_MS);
     }
 
     const watched = this.ctx.storage.sql
@@ -999,10 +1049,7 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
   }
 
   private async runRpcMintSweep(): Promise<void> {
-    const mintRows = this.ctx.storage.sql
-      .exec<{ mint: string }>("SELECT DISTINCT mint FROM wallet_holdings WHERE is_exempt = 0")
-      .toArray();
-    const mints = mintRows.map((r) => r.mint);
+    const mints = this.getMonitorableMints(Date.now());
     if (mints.length === 0) return;
 
     const audits = await inspectMintsBatch(this.rpcUrl, mints);
@@ -1148,35 +1195,42 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
       )
       .one();
 
-    if (sched.next_ws_idle_at > 0 && nowMs >= sched.next_ws_idle_at) {
-      this.closeCoinGeckoWs("idle-ttl");
+    const hasFg = this.hasActiveForeground(nowMs);
+    const hasWork = this.getMonitorableMints(nowMs).length > 0;
+    if (
+      this.cgWs !== null &&
+      ((sched.next_ws_idle_at > 0 && nowMs >= sched.next_ws_idle_at) ||
+        (!hasFg && sched.next_ws_idle_at === 0) ||
+        (!hasFg && !hasWork))
+    ) {
+      this.closeCoinGeckoWs("idle-sleep");
     }
 
-    const watchedCount = this.ctx.storage.sql
-      .exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM watched_wallets")
-      .one().cnt;
-
     if (sched.next_rest_at > 0 && nowMs >= sched.next_rest_at) {
-      try {
-        await this.runBaselineRestSweep();
-      } catch {
-        // Keep alarm loop alive across transient CoinGecko errors
+      if (hasWork) {
+        try {
+          await this.runBaselineRestSweep();
+        } catch {
+          // Keep alarm loop alive across transient CoinGecko errors
+        }
       }
       this.ctx.storage.sql.exec(
         "UPDATE alarm_schedule SET next_rest_at = ? WHERE id = 1",
-        watchedCount > 0 ? nowMs + 30_000 : 0,
+        hasWork ? nowMs + (hasFg ? 30_000 : 120_000) : 0,
       );
     }
 
     if (sched.next_rpc_at > 0 && nowMs >= sched.next_rpc_at) {
-      try {
-        await this.runRpcMintSweep();
-      } catch {
-        // Keep alarm loop alive across transient RPC errors
+      if (hasWork) {
+        try {
+          await this.runRpcMintSweep();
+        } catch {
+          // Keep alarm loop alive across transient RPC errors
+        }
       }
       this.ctx.storage.sql.exec(
         "UPDATE alarm_schedule SET next_rpc_at = ? WHERE id = 1",
-        watchedCount > 0 ? nowMs + 300_000 : 0,
+        hasWork ? nowMs + (hasFg ? 300_000 : 600_000) : 0,
       );
     }
 
@@ -1215,6 +1269,12 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
         const pingRow = this.ctx.storage.sql.exec<{ ok: number }>("SELECT 1 AS ok").one();
         const sqliteReady = pingRow.ok === 1;
         const used = getTodayCredits(this.ctx.storage.sql);
+        const nowMs = Date.now();
+        const sched = this.ctx.storage.sql
+          .exec<{ next_rest_at: number; next_rpc_at: number; next_ws_idle_at: number }>(
+            "SELECT next_rest_at, next_rpc_at, next_ws_idle_at FROM alarm_schedule WHERE id = 1",
+          )
+          .one();
         const usdcKeyBytes = getBase58Encoder().encode(SAFE_HARBOR_MINTS.Usdc);
         return jsonRes({
           ok: sqliteReady,
@@ -1228,6 +1288,13 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
           exemptBluechipCount: EXEMPT_BLUECHIP_MINTS.size,
           creditBudget: { used, cap: this.creditCap },
           wsActive: this.cgWs !== null,
+          activeForeground: this.hasActiveForeground(nowMs),
+          monitorableMintCount: this.getMonitorableMints(nowMs).length,
+          alarmSchedule: {
+            nextRestAt: sched.next_rest_at,
+            nextRpcAt: sched.next_rpc_at,
+            nextWsIdleAt: sched.next_ws_idle_at,
+          },
           modules: {
             shieldMachine: EXEMPT_BLUECHIP_MINTS.has(SAFE_HARBOR_MINTS.Usdc),
             effect: true,
@@ -1612,6 +1679,7 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
           nowMs + FOREGROUND_IDLE_MS,
           wallet,
         );
+        await this.rearmAlarmsIfSleeping(nowMs);
 
         const { portfolioMode, shadowWallet } = this.getWalletMode(wallet);
         const isSimMode = portfolioMode !== "live";
@@ -1719,6 +1787,8 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
 
         if (wsMints.length > 0) {
           await this.ensureOnDemandCoinGeckoWs(wsMints, wsPools, FOREGROUND_IDLE_MS);
+        } else if (this.cgWs !== null && this.getMonitorableMints(nowMs).length === 0) {
+          this.closeCoinGeckoWs("no-mints");
         }
 
         positions.sort((a, b) => (STATUS_RANK[b.status] ?? 0) - (STATUS_RANK[a.status] ?? 0));
@@ -1782,6 +1852,7 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
             nowMs + FOREGROUND_IDLE_MS,
             nowSec,
           );
+          await this.rearmAlarmsIfSleeping(nowMs);
           const balances = await fetchWalletBalances(apiKey, this.ctx.storage.sql, this.creditCap, auth.wallet, MIN_WATCH_USD);
           const nonExempt = balances.holdings
             .filter((h) => !EXEMPT_BLUECHIP_MINTS.has(h.mint) && h.valueUsd >= MIN_WATCH_USD)
@@ -1807,6 +1878,9 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
               EXEMPT_BLUECHIP_MINTS.has(h.mint) ? 1 : 0,
               nowSec,
             );
+          }
+          if (nonExempt.length === 0 && this.cgWs !== null && this.getMonitorableMints(nowMs).length === 0) {
+            this.closeCoinGeckoWs("no-mints");
           }
           const summary = await this.rebuildWalletSummary(auth.wallet);
           return jsonRes({
@@ -1930,6 +2004,7 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
             nowMs + FOREGROUND_IDLE_MS,
             nowSec,
           );
+          await this.rearmAlarmsIfSleeping(nowMs);
           const summary = await this.rebuildWalletSummary(auth.wallet);
           return jsonRes({
             ok: true,
@@ -2077,6 +2152,7 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
           nowMs + FOREGROUND_IDLE_MS,
           nowSec,
         );
+        await this.rearmAlarmsIfSleeping(nowMs);
         const summary = await this.rebuildWalletSummary(auth.wallet);
         return jsonRes({
           ok: true,
