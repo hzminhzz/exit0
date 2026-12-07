@@ -3,7 +3,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import * as Haptics from 'expo-haptics'
 import { useLocalSearchParams, useRouter } from 'expo-router'
 import { toUint8Array } from 'js-base64'
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { ActivityIndicator, Linking, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native'
 import { Gesture, GestureDetector } from 'react-native-gesture-handler'
 import Animated, { runOnJS, useAnimatedStyle, useSharedValue, withSpring } from 'react-native-reanimated'
@@ -55,9 +55,29 @@ function formatTokenAmount(raw: string, decimals: number): string {
   return ui.toLocaleString(undefined, { maximumFractionDigits: 6 })
 }
 
+function formatQuoteError(err: unknown, targetLabel: string): string {
+  const raw = formatError(err)
+  const lower = raw.toLowerCase()
+  if (lower.includes('no_routes_found') || lower.includes('no routes found')) {
+    return `No Jupiter swap route available for this token into ${targetLabel}. Try another Safe Harbor target.`
+  }
+  if (lower.includes('zero simulated balance') || lower.includes('zero on-chain balance')) {
+    return raw
+  }
+  if (raw.includes('{') && raw.includes('}')) {
+    const cleaned = raw
+      .replace(/\{[\s\S]*\}/, '')
+      .trim()
+      .replace(/:$/, '')
+    return cleaned || `Unable to fetch Jupiter quote for ${targetLabel}.`
+  }
+  return raw
+}
+
 export default function EjectScreen() {
   const router = useRouter()
   const queryClient = useQueryClient()
+  const scrollViewRef = useRef<React.ComponentRef<typeof ScrollView>>(null)
   const { signAndSendRawTransaction } = useSeekerWallet()
   const params = useLocalSearchParams<{
     mint: string
@@ -226,8 +246,23 @@ export default function EjectScreen() {
     }
   }
 
+  const quote = quoteQuery.data
+  const targetLabel = SAFE_HARBORS.find((h) => h.id === target)?.label ?? target.toUpperCase()
+  const displaySymbol = params.symbol || quote?.inputSymbol || (isDrill ? 'BONK' : ellipsify(mint, 6))
+  const canEject = phase === 'ready' && Boolean(quote) && !quoteQuery.isLoading && !quoteQuery.error
+  const highImpact = (quote?.priceImpactPct ?? 0) > 3
+
+  useEffect(() => {
+    if (phase === 'ejected') {
+      const timer = setTimeout(() => {
+        scrollViewRef.current?.scrollToEnd({ animated: true })
+      }, 100)
+      return () => clearTimeout(timer)
+    }
+  }, [phase])
+
   const panGesture = Gesture.Pan()
-    .enabled(phase === 'ready')
+    .enabled(canEject)
     .onUpdate((e) => {
       slideX.value = Math.max(0, Math.min(TRACK_MAX_X, e.translationX))
     })
@@ -244,22 +279,19 @@ export default function EjectScreen() {
     transform: [{ translateX: slideX.value }],
   }))
 
-  const quote = quoteQuery.data
-  const highImpact = (quote?.priceImpactPct ?? 0) > 3
-
   return (
     <SafeAreaView style={styles.screen} edges={['bottom']}>
-      <ScrollView contentContainerStyle={styles.scroll}>
+      <ScrollView ref={scrollViewRef} contentContainerStyle={styles.scroll}>
         <View style={styles.alertBanner}>
           <Text style={styles.alertTitle}>
             {isAnySim
               ? `${simLabel} ${initialStatus.toUpperCase()} ALERT`
               : `${initialStatus.toUpperCase()} THREAT ACTIVE`}
           </Text>
-          <Text style={styles.alertSub}>
-            {params.symbol || ellipsify(mint, 6)} • 100% Full-Position Emergency Eject
+          <Text style={styles.alertSub}>{displaySymbol} • 100% Full-Position Emergency Eject</Text>
+          <Text style={styles.monoSmall} numberOfLines={1} ellipsizeMode="middle">
+            {mint}
           </Text>
-          <Text style={styles.monoSmall}>{mint}</Text>
         </View>
 
         <View style={styles.card}>
@@ -300,28 +332,27 @@ export default function EjectScreen() {
           {quoteQuery.isLoading ? (
             <ActivityIndicator color="#F87171" style={{ marginVertical: 12 }} />
           ) : quoteQuery.error ? (
-            <Text style={styles.errorText}>{formatError(quoteQuery.error)}</Text>
+            <Text style={styles.errorText}>{formatQuoteError(quoteQuery.error, targetLabel)}</Text>
           ) : quote ? (
             <>
               <View style={styles.rowBetween}>
                 <Text style={styles.kvKey}>Selling (100%)</Text>
                 <Text style={styles.kvVal}>
-                  {formatTokenAmount(quote.inAmount, quote.inputDecimals ?? 6)}{' '}
-                  {quote.inputSymbol || params.symbol || ellipsify(mint, 4)}
+                  {formatTokenAmount(quote.inAmount, quote.inputDecimals ?? 6)} {quote.inputSymbol || displaySymbol}
                 </Text>
               </View>
               <View style={styles.rowBetween}>
-                <Text style={styles.kvKey}>Est. Received ({target.toUpperCase()})</Text>
+                <Text style={styles.kvKey}>Est. Received ({targetLabel})</Text>
                 <Text style={styles.kvVal}>
                   {formatTokenAmount(quote.outAmount, quote.outputDecimals ?? DEFAULT_OUTPUT_DECIMALS[target])}{' '}
-                  {quote.outputSymbol || target.toUpperCase()}
+                  {quote.outputSymbol || targetLabel}
                 </Text>
               </View>
               <View style={styles.rowBetween}>
-                <Text style={styles.kvKey}>Min Received ({target.toUpperCase()})</Text>
+                <Text style={styles.kvKey}>Min Received ({targetLabel})</Text>
                 <Text style={styles.kvVal}>
                   {formatTokenAmount(quote.minOutAmount, quote.outputDecimals ?? DEFAULT_OUTPUT_DECIMALS[target])}{' '}
-                  {quote.outputSymbol || target.toUpperCase()}
+                  {quote.outputSymbol || targetLabel}
                 </Text>
               </View>
               <View style={styles.rowBetween}>
@@ -341,7 +372,7 @@ export default function EjectScreen() {
 
         {phase === 'ejected' ? (
           <View style={styles.successCard}>
-            <Text style={styles.successTitle}>EJECTED TO {target.toUpperCase()}</Text>
+            <Text style={styles.successTitle}>EJECTED TO {targetLabel}</Text>
             <Text style={styles.successBody}>{statusMessage}</Text>
             {txSignature ? (
               <Pressable
@@ -363,9 +394,15 @@ export default function EjectScreen() {
           </View>
         ) : (
           <View style={styles.ejectContainer}>
-            <View testID="slide-to-eject-track" style={styles.slideTrack}>
+            <View testID="slide-to-eject-track" style={[styles.slideTrack, !canEject && styles.disabledControl]}>
               <Text style={styles.slideHint}>
-                {phase === 'ready' ? `SLIDE TO EJECT → ${target.toUpperCase()}` : (statusMessage ?? 'EXECUTING...')}
+                {phase !== 'ready'
+                  ? (statusMessage ?? 'EXECUTING...')
+                  : quoteQuery.error
+                    ? `NO ROUTE FOR ${targetLabel}`
+                    : quoteQuery.isLoading || !quote
+                      ? 'FETCHING LIVE QUOTE...'
+                      : `SLIDE TO EJECT → ${targetLabel}`}
               </Text>
               <GestureDetector gesture={panGesture}>
                 <Animated.View style={[styles.slideThumb, thumbStyle]}>
@@ -377,12 +414,16 @@ export default function EjectScreen() {
             <Pressable
               testID="slide-to-eject-confirm"
               accessibilityLabel="Confirm Emergency Eject"
-              style={styles.accessibleBtn}
+              style={[styles.accessibleBtn, !canEject && styles.disabledControl]}
               onPress={() => void executeEject()}
-              disabled={phase !== 'ready' || quoteQuery.isLoading}
+              disabled={!canEject}
             >
               <Text style={styles.accessibleBtnText}>
-                {phase === 'ready' ? `CONFIRM EMERGENCY EJECT (${target.toUpperCase()})` : 'PROCESSING...'}
+                {phase !== 'ready'
+                  ? 'PROCESSING...'
+                  : quoteQuery.error
+                    ? `ROUTE UNAVAILABLE (${targetLabel})`
+                    : `CONFIRM EMERGENCY EJECT (${targetLabel})`}
               </Text>
             </Pressable>
 
@@ -415,7 +456,7 @@ export default function EjectScreen() {
 
 const styles = StyleSheet.create({
   screen: { flex: 1, backgroundColor: '#090D16' },
-  scroll: { padding: 16, gap: 14, paddingBottom: 32 },
+  scroll: { padding: 16, gap: 14, paddingBottom: 84 },
   alertBanner: {
     backgroundColor: '#7F1D1D',
     borderColor: '#EF4444',
@@ -489,6 +530,7 @@ const styles = StyleSheet.create({
     borderRadius: 12,
     alignItems: 'center',
   },
+  disabledControl: { opacity: 0.42 },
   accessibleBtnText: { color: '#FFF', fontWeight: '800', fontSize: 13 },
   successCard: {
     backgroundColor: '#064E3B',

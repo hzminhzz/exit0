@@ -14,15 +14,14 @@
     "ios": "expo run:ios",
     "lint": "expo lint --fix",
     "lint:check": "expo lint",
-    "reset-project": "node ./scripts/reset-project.js",
     "start": "expo start",
     "test": "vitest run",
     "test:coverage": "vitest run --coverage",
     "test:watch": "vitest",
     "web": "expo start --web"
   },
-  "displayName": "Expo Kit Minimal example",
-  "description": "A minimal template for building a Solana mobile app with Expo, React Native, and Solana Kit.",
+  "displayName": "Exit0",
+  "description": "Solana Mobile emergency wallet shield for Seeker & Android MWA wallets.",
   "usecase": "Mobile",
   "keywords": [
     "expo",

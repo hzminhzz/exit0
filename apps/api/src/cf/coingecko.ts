@@ -21,7 +21,7 @@ export function getTodayCredits(sql: SqlLike): number {
       todayUtc(),
     )
     .toArray();
-  return rows[0]?.credits_used ?? 0;
+  return Math.round((rows[0]?.credits_used ?? 0) * 100) / 100;
 }
 
 export function canSpendCredits(sql: SqlLike, cap: number, delta: number): boolean {

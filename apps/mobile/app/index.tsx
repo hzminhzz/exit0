@@ -51,6 +51,21 @@ const STATUS_COLORS: Record<string, { bg: string; text: string; border: string }
 }
 
 const SHADOW_WHALE_PRESET = '5tzFkiKscXHK5ZXCGbXZxdw7gTjjD1mBwuoFbhUvuAi9'
+const BASE58_PUBKEY_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/
+
+function formatUsd(val: number): string {
+  return val.toLocaleString('en-US', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })
+}
+
+function formatUiAmount(val: number): string {
+  return val.toLocaleString('en-US', {
+    minimumFractionDigits: 4,
+    maximumFractionDigits: 4,
+  })
+}
 
 export default function ShieldHomeScreen() {
   const router = useRouter()
@@ -63,8 +78,15 @@ export default function ShieldHomeScreen() {
   const [scanInput, setScanInput] = useState('')
   const [showShadowForm, setShowShadowForm] = useState(false)
   const [shadowInput, setShadowInput] = useState('')
+  const [shadowError, setShadowError] = useState<string | null>(null)
   const [noticeMsg, setNoticeMsg] = useState<string | null>(null)
   const seenAlertsRef = useRef<Map<string, number>>(new Map())
+
+  useEffect(() => {
+    if (!noticeMsg) return
+    const timer = setTimeout(() => setNoticeMsg(null), 7000)
+    return () => clearTimeout(timer)
+  }, [noticeMsg])
 
   useEffect(() => {
     void loadSavedSession().then((saved) => {
@@ -94,13 +116,18 @@ export default function ShieldHomeScreen() {
       const prevCount = seenAlertsRef.current.get(key) ?? 0
       if ((pos.alarm === 'Siren' || pos.alarm === 'Banner') && pushCounter > prevCount) {
         seenAlertsRef.current.set(key, pushCounter)
+        const scopePrefix = pos.isDrill
+          ? '[DRILL] '
+          : pos.simMode === 'shadow'
+            ? '[SHADOW] '
+            : pos.simMode === 'synthetic'
+              ? '[SYNTH] '
+              : ''
         void fireLocalThreatNotification({
           title:
             pos.alarm === 'Siren'
-              ? `EXIT0 RED SIREN: ${pos.symbol}`
-              : pos.isDrill
-                ? `[DRILL] ALERT: ${pos.symbol}`
-                : `Exit0 ${pos.status.toUpperCase()}: ${pos.symbol}`,
+              ? `${scopePrefix}EXIT0 RED SIREN: ${pos.symbol}`
+              : `${scopePrefix}Exit0 ${pos.status.toUpperCase()}: ${pos.symbol}`,
           body: pos.reasons[0] || `Trigger: ${pos.lastTrigger}. Tap EJECT NOW → USDC.`,
           mint: pos.mint,
           symbol: pos.symbol,
@@ -149,7 +176,7 @@ export default function ShieldHomeScreen() {
       })
       setBusyMessage('Syncing CoinGecko holdings & Token-2022 audit...')
       const pushToken = await tryGetExpoPushToken()
-      const watchRes = await registerWatch(nextSession.token, pushToken)
+      const watchRes = await registerWatch(nextSession.token, pushToken, true)
       await syncAndroidWidget(watchRes.summary)
       setSession(nextSession)
       await queryClient.invalidateQueries({ queryKey: ['wallet-positions', nextSession.wallet] })
@@ -186,7 +213,7 @@ export default function ShieldHomeScreen() {
       await queryClient.invalidateQueries({ queryKey: ['wallet-positions', session.wallet] })
       router.push({
         pathname: '/eject/[mint]',
-        params: { mint: drill.mint, drill: '1', status: 'Red' },
+        params: { mint: drill.mint, drill: '1', status: 'Red', symbol: 'BONK' },
       })
     } catch (err) {
       setErrorMsg(formatError(err))
@@ -233,9 +260,20 @@ export default function ShieldHomeScreen() {
   async function handleSwitchMode(mode: PortfolioMode, shadowWallet?: string) {
     if (!session) return
     setErrorMsg(null)
-    if (mode === 'shadow' && !shadowWallet) {
-      setShowShadowForm(true)
-      return
+    setShadowError(null)
+    if (mode === 'shadow') {
+      const trimmed = (shadowWallet ?? '').trim()
+      if (!trimmed) {
+        setShowShadowForm(true)
+        return
+      }
+      if (!BASE58_PUBKEY_RE.test(trimmed)) {
+        setShadowError('Invalid Solana wallet address — paste a valid base58 public key (32–44 characters).')
+        return
+      }
+      shadowWallet = trimmed
+    } else {
+      setShowShadowForm(false)
     }
     setBusyMessage(
       mode === 'synthetic'
@@ -248,9 +286,15 @@ export default function ShieldHomeScreen() {
       const res = await setPortfolioMode(session.token, { mode, shadowWallet })
       await syncAndroidWidget(res.summary)
       setShowShadowForm(false)
+      setShadowError(null)
       await queryClient.invalidateQueries({ queryKey: ['wallet-positions', session.wallet] })
     } catch (err) {
-      setErrorMsg(formatError(err))
+      const msg = formatError(err)
+      if (mode === 'shadow') {
+        setShadowError(msg)
+      } else {
+        setErrorMsg(msg)
+      }
     } finally {
       setBusyMessage(null)
     }
@@ -483,26 +527,34 @@ export default function ShieldHomeScreen() {
               </Pressable>
               <Pressable
                 testID="mode-shadow-btn"
-                style={[styles.modePill, (activeMode === 'shadow' || showShadowForm) && styles.modePillActiveSim]}
-                onPress={() => setShowShadowForm((prev) => !prev)}
+                style={[
+                  styles.modePill,
+                  activeMode === 'shadow' && styles.modePillActiveSim,
+                  showShadowForm && activeMode !== 'shadow' && styles.modePillDraft,
+                ]}
+                onPress={() => {
+                  setShadowError(null)
+                  setShowShadowForm((prev) => !prev)
+                }}
                 disabled={Boolean(busyMessage)}
               >
-                <Text
-                  style={[
-                    styles.modePillText,
-                    (activeMode === 'shadow' || showShadowForm) && styles.modePillTextActive,
-                  ]}
-                >
-                  SHADOW
-                </Text>
+                <Text style={[styles.modePillText, activeMode === 'shadow' && styles.modePillTextActive]}>SHADOW</Text>
               </Pressable>
             </View>
 
             {activeMode === 'synthetic' ? (
-              <View style={styles.simBanner}>
-                <Text style={styles.simBannerText}>
+              <View style={styles.simBannerRow}>
+                <Text style={[styles.simBannerText, { flex: 1 }]}>
                   [SYNTHETIC PORTFOLIO] Live CoinGecko prices &amp; Jupiter v1 quotes • Simulated eject (0 SOL spent)
                 </Text>
+                <Pressable
+                  testID="reset-synthetic-btn"
+                  style={styles.simResetBtn}
+                  onPress={() => handleSwitchMode('synthetic')}
+                  disabled={Boolean(busyMessage)}
+                >
+                  <Text style={styles.simResetBtnText}>Reset Demo</Text>
+                </Pressable>
               </View>
             ) : activeMode === 'shadow' && shadowAddr ? (
               <View style={styles.simBanner}>
@@ -525,10 +577,18 @@ export default function ShieldHomeScreen() {
                   placeholder="Paste Solana wallet address..."
                   placeholderTextColor="#64748B"
                   value={shadowInput}
-                  onChangeText={setShadowInput}
+                  onChangeText={(txt) => {
+                    setShadowInput(txt)
+                    if (shadowError) setShadowError(null)
+                  }}
                   autoCapitalize="none"
                   autoCorrect={false}
                 />
+                {shadowError ? (
+                  <View testID="shadow-error-banner" style={styles.bannerError}>
+                    <Text style={styles.bannerErrorText}>{shadowError}</Text>
+                  </View>
+                ) : null}
                 <View style={styles.actionRow}>
                   <Pressable
                     testID="shadow-load-btn"
@@ -588,6 +648,14 @@ export default function ShieldHomeScreen() {
             {noticeMsg ? (
               <View style={styles.bannerInfo}>
                 <Text style={styles.bannerInfoText}>{noticeMsg}</Text>
+                <Pressable
+                  testID="dismiss-notice-btn"
+                  accessibilityLabel="Dismiss notice"
+                  onPress={() => setNoticeMsg(null)}
+                  hitSlop={8}
+                >
+                  <Text style={styles.bannerDismissText}>✕</Text>
+                </Pressable>
               </View>
             ) : null}
 
@@ -626,7 +694,7 @@ export default function ShieldHomeScreen() {
                                 : pos.symbol}
                         </Text>
                         <Text style={styles.posSub}>
-                          ${pos.valueUsd.toFixed(2)} • Epoch {pos.epoch}
+                          ${formatUsd(pos.valueUsd)} • Epoch {pos.epoch}
                         </Text>
                       </View>
                       <View style={[styles.statusPill, { backgroundColor: pal.bg }]}>
@@ -657,7 +725,7 @@ export default function ShieldHomeScreen() {
                   <View key={h.mint} style={styles.harborRow}>
                     <Text style={styles.harborSymbol}>{h.symbol}</Text>
                     <Text style={styles.harborVal}>
-                      {h.balance_ui.toFixed(4)} • ${h.value_usd.toFixed(2)}
+                      {formatUiAmount(h.balance_ui)} • ${formatUsd(h.value_usd)}
                     </Text>
                   </View>
                 ))}
@@ -833,6 +901,7 @@ const styles = StyleSheet.create({
   },
   modePillActive: { backgroundColor: '#064E3B', borderColor: '#10B981' },
   modePillActiveSim: { backgroundColor: '#4C1D95', borderColor: '#A855F7' },
+  modePillDraft: { borderColor: '#A855F7', borderStyle: 'dashed' },
   modePillText: { color: '#94A3B8', fontSize: 11, fontWeight: '800' },
   modePillTextActive: { color: '#F8FAFC' },
   simBanner: {
@@ -843,6 +912,26 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     paddingVertical: 8,
   },
+  simBannerRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    backgroundColor: '#2E1065',
+    borderColor: '#7E22CE',
+    borderWidth: 1,
+    borderRadius: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+  },
+  simResetBtn: {
+    backgroundColor: '#581C87',
+    borderColor: '#A855F7',
+    borderWidth: 1,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 8,
+  },
+  simResetBtnText: { color: '#F3E8FF', fontSize: 11, fontWeight: '800' },
   simBannerText: { color: '#E9D5FF', fontSize: 12, fontWeight: '700' },
   secondaryBtnInline: {
     backgroundColor: '#1E293B',
@@ -917,6 +1006,7 @@ const styles = StyleSheet.create({
     borderRadius: 12,
   },
   bannerInfoText: { color: '#BAE6FD', fontSize: 13, flex: 1 },
+  bannerDismissText: { color: '#BAE6FD', fontSize: 15, fontWeight: '800', paddingHorizontal: 4 },
   bannerError: {
     backgroundColor: '#7F1D1D',
     padding: 12,

@@ -59,7 +59,9 @@ export function buildFallbackAuthMessage(payload: IssuedSiwsPayload, walletAddre
 export function issueSiwsNonce(sql: SqlLike, publicApiOrigin: string): IssuedSiwsPayload {
   const parsed = new URL(publicApiOrigin);
   const nowMs = Date.now();
-  const expiresAtSec = Math.floor(nowMs / 1000) + NONCE_TTL_SECS;
+  const nowSec = Math.floor(nowMs / 1000);
+  const expiresAtSec = nowSec + NONCE_TTL_SECS;
+  sql.exec("DELETE FROM siws_nonces WHERE expires_at <= ?", nowSec);
   const payload: IssuedSiwsPayload = {
     chainId: "solana:mainnet",
     domain: parsed.host,
@@ -148,6 +150,7 @@ export async function createSession(
   const rawToken = `e0_${randomHex(32)}`;
   const tokenHash = await sha256Hex(`${signingSecret}:${rawToken}`);
   const nowSec = Math.floor(Date.now() / 1000);
+  sql.exec("DELETE FROM sessions WHERE expires_at <= ?", nowSec);
   const expiresAt = nowSec + SESSION_TTL_SECS;
   sql.exec(
     `INSERT INTO sessions (token_hash, wallet, seeker_verified, sgt_mints_json, watch_cap, expires_at, created_at)

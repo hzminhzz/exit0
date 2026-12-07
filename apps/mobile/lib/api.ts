@@ -1,5 +1,6 @@
 import AsyncStorage from '@react-native-async-storage/async-storage'
 import type { SeekerSignInPayload, SeekerSignInResult } from '@solana-mobile/seeker-connect-react-native'
+import { AppState } from 'react-native'
 import { AppConfig } from '@/constants/app-config'
 import { EXIT0_WALLET_ADDRESS_KEY } from '@/widgets/widget-task-handler'
 
@@ -203,6 +204,45 @@ function apiUrl(path: string): string {
   return `${AppConfig.apiBaseUrl}${path}`
 }
 
+function delayMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+async function waitForAppActive(timeoutMs = 4000): Promise<void> {
+  if (AppState.currentState !== 'active') {
+    await new Promise<void>((resolve) => {
+      let settled = false
+      const done = () => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        sub.remove()
+        resolve()
+      }
+      const sub = AppState.addEventListener('change', (state) => {
+        if (state === 'active') done()
+      })
+      const timer = setTimeout(done, timeoutMs)
+    })
+  }
+  // Brief settle window so Android 15 netpolicy lifts APP_BACKGROUND firewall rules
+  await delayMs(350)
+}
+
+function isTransientNetworkError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err)
+  const lower = msg.toLowerCase()
+  return (
+    lower.includes('network request failed') ||
+    lower.includes('unknownhostexception') ||
+    lower.includes('failed to fetch') ||
+    lower.includes('fetch failed') ||
+    lower.includes('unable to resolve host') ||
+    lower.includes('eai_again') ||
+    lower.includes('timeout')
+  )
+}
+
 async function apiJson<T>(path: string, init?: RequestInit, token?: string): Promise<T> {
   const headers: Record<string, string> = {
     accept: 'application/json',
@@ -215,6 +255,30 @@ async function apiJson<T>(path: string, init?: RequestInit, token?: string): Pro
     throw new Error(data.error || `Request failed (${res.status})`)
   }
   return data
+}
+
+async function apiJsonWithForegroundRetry<T>(path: string, init?: RequestInit, token?: string): Promise<T> {
+  const delays = [0, 400, 900, 1600]
+  let lastErr: unknown
+  for (let i = 0; i < delays.length; i += 1) {
+    if (i === 0) {
+      await waitForAppActive(4000)
+    } else {
+      await delayMs(delays[i]!)
+      if (AppState.currentState !== 'active') {
+        await waitForAppActive(2000)
+      }
+    }
+    try {
+      return await apiJson<T>(path, init, token)
+    } catch (err) {
+      lastErr = err
+      if (!isTransientNetworkError(err) || i === delays.length - 1) {
+        throw err
+      }
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error('Network request failed')
 }
 
 export async function loadSavedSession(): Promise<Exit0Session | null> {
@@ -296,7 +360,7 @@ export async function authenticateWithWallet(params: {
     }
   }
 
-  const session = await apiJson<Exit0Session>('/v1/auth/siws/verify', {
+  const session = await apiJsonWithForegroundRetry<Exit0Session>('/v1/auth/siws/verify', {
     method: 'POST',
     body: JSON.stringify(verifyBody),
   })
@@ -304,10 +368,10 @@ export async function authenticateWithWallet(params: {
   return session
 }
 
-export async function registerWatch(token: string, pushToken?: string) {
-  return apiJson<{ ok: boolean; summary: WalletShieldSummary }>(
+export async function registerWatch(token: string, pushToken?: string, resetToLive?: boolean) {
+  return apiJsonWithForegroundRetry<{ ok: boolean; summary: WalletShieldSummary }>(
     '/v1/watch',
-    { method: 'POST', body: JSON.stringify({ pushToken }) },
+    { method: 'POST', body: JSON.stringify({ pushToken, ...(resetToLive ? { resetToLive: true } : {}) }) },
     token,
   )
 }

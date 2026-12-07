@@ -86,7 +86,9 @@ export interface ThreatNotificationPayload {
 export async function fireLocalThreatNotification(params: ThreatNotificationPayload): Promise<void> {
   try {
     const isSiren = params.alarm === 'Siren'
+    const scope = params.isDrill ? 'drill' : params.simMode || 'live'
     await Notifications.scheduleNotificationAsync({
+      identifier: `exit0-${scope}-${params.mint}`,
       content: {
         title: params.title,
         body: params.body,
@@ -120,6 +122,7 @@ export async function scheduleLockscreenAlarmTest(params: {
   readonly simMode?: string
 }): Promise<void> {
   await Notifications.scheduleNotificationAsync({
+    identifier: 'exit0-lockscreen-alarm-test',
     content: {
       title: `EXIT0 RED SIREN: ${params.symbol}`,
       body: 'Simulated 48% LP drain — tap EJECT NOW → USDC immediately.',

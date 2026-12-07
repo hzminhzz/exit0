@@ -58,9 +58,13 @@ export default function TokenScanScreen() {
               </View>
 
               <Text style={styles.tokenTitle}>
-                {data.name} ({data.symbol})
+                {data.name.trim().toLowerCase() === data.symbol.trim().toLowerCase()
+                  ? data.name
+                  : `${data.name} (${data.symbol})`}
               </Text>
-              <Text style={styles.mono}>{data.mint}</Text>
+              <Text style={styles.mono} numberOfLines={1} ellipsizeMode="middle">
+                {data.mint}
+              </Text>
               {data.resolvedFromPool ? (
                 <Text style={styles.poolNote}>Resolved from pool: {ellipsify(data.resolvedFromPool, 6)}</Text>
               ) : null}
@@ -163,7 +167,7 @@ export default function TokenScanScreen() {
 
 const styles = StyleSheet.create({
   screen: { flex: 1, backgroundColor: '#090D16' },
-  scroll: { padding: 16, gap: 14, paddingBottom: 32 },
+  scroll: { padding: 16, gap: 14, paddingBottom: 84 },
   loadingBox: { paddingVertical: 48, alignItems: 'center', gap: 12 },
   loadingText: { color: '#94A3B8', fontSize: 13, textAlign: 'center' },
   verdictCard: {

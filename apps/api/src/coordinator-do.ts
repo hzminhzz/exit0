@@ -70,8 +70,12 @@ export interface WorkerEnv {
 }
 
 const DRILL_DEFAULT_MINT = "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263";
-const DRILL_SIM_INPUT_MINT = SAFE_HARBOR_MINTS.Usdc;
-const DRILL_SIM_AMOUNT_RAW = "1000000";
+const DRILL_SIM_INPUT_MINT = DRILL_DEFAULT_MINT;
+const DRILL_SIM_AMOUNT_RAW = "100000000000";
+const DRILL_SIM_DECIMALS = 5;
+const DRILL_SIM_UI = 1_000_000;
+const SCAN_CACHE_TTL_MS = 45_000;
+const SCAN_CACHE_MAX_ENTRIES = 100;
 const MIN_WATCH_USD = 0.1;
 const MAX_GLOBAL_WS_MINTS = 10;
 const FOREGROUND_IDLE_MS = 120_000;
@@ -317,9 +321,21 @@ function parseSafeHarbor(value: unknown): Exclude<SafeHarbor, "NoTarget"> | null
   return null;
 }
 
+function safeDecodeSegment(raw: string): string | null {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+}
+
 function formatPnlLabel(usd: number): string {
   const sign = usd >= 0 ? "+" : "-";
-  return `${sign}$${Math.abs(usd).toFixed(2)} (24h)`;
+  const formatted = Math.abs(usd).toLocaleString("en-US", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+  return `${sign}$${formatted} (24h)`;
 }
 
 export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
@@ -328,6 +344,8 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
   private wsSubscribedPools = new Set<string>();
   private registryService: ShieldRegistry["Service"] | null = null;
   private scanIpHits = new Map<string, { windowStart: number; count: number }>();
+  private nonceIpHits = new Map<string, { windowStart: number; count: number }>();
+  private scanCache = new Map<string, { expiresAt: number; payload: unknown }>();
   private wsLiveStats = new Map<string, { bvo: number; svo: number; updatedAt: number }>();
 
   constructor(ctx: DurableObjectState, env: WorkerEnv) {
@@ -460,10 +478,17 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
     const token = row?.push_token?.trim();
     if (!token || !token.startsWith("ExponentPushToken[")) return;
 
+    const prefix = payload.isDrill
+      ? "[DRILL] "
+      : payload.simMode === "shadow"
+        ? "[SHADOW] "
+        : payload.simMode === "synthetic"
+          ? "[SYNTH] "
+          : "";
     const title =
       payload.alarm === "Siren"
-        ? `🚨 EXIT0 RED SIREN: ${payload.symbol}`
-        : `⚠️ EXIT0 ${payload.status.toUpperCase()}: ${payload.symbol}`;
+        ? `🚨 ${prefix}EXIT0 RED SIREN: ${payload.symbol}`
+        : `⚠️ ${prefix}EXIT0 ${payload.status.toUpperCase()}: ${payload.symbol}`;
     try {
       await fetch("https://exp.host/--/api/v2/push/send", {
         method: "POST",
@@ -1251,6 +1276,19 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
     return true;
   }
 
+  private checkNonceRateLimit(request: Request): boolean {
+    const ip = request.headers.get("cf-connecting-ip") || "local";
+    const now = Date.now();
+    const cur = this.nonceIpHits.get(ip);
+    if (!cur || now - cur.windowStart > 60_000) {
+      this.nonceIpHits.set(ip, { windowStart: now, count: 1 });
+      return true;
+    }
+    if (cur.count >= 20) return false;
+    cur.count += 1;
+    return true;
+  }
+
   private async requireAuth(request: Request): Promise<SessionRecord | Response> {
     const session = await authenticateRequest(this.ctx.storage.sql, this.signingSecret, request);
     if (!session) {
@@ -1306,6 +1344,17 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
       }
 
       if (method === "POST" && path === "/v1/auth/siws/nonce") {
+        if (!this.checkNonceRateLimit(request)) {
+          return jsonRes({ error: "Rate limit exceeded (20 nonce requests/min)" }, 429);
+        }
+        const rawBody = await request.text();
+        if (rawBody.trim().length > 0) {
+          try {
+            JSON.parse(rawBody);
+          } catch {
+            return jsonRes({ error: "Malformed JSON body" }, 400);
+          }
+        }
         const payload = issueSiwsNonce(this.ctx.storage.sql, this.env.PUBLIC_API_ORIGIN);
         return jsonRes({
           payload,
@@ -1379,16 +1428,24 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
         if (!this.checkScanRateLimit(request)) {
           return jsonRes({ error: "Rate limit exceeded (30 scans/min)" }, 429);
         }
-        const rawAddr = decodeURIComponent(scanMatch[1]!);
+        const rawAddr = safeDecodeSegment(scanMatch[1]!);
+        if (!rawAddr) {
+          return jsonRes({ error: "Invalid URL encoding" }, 400);
+        }
         if (!isAddress(rawAddr)) {
           return jsonRes({ error: "Invalid Solana base58 address" }, 400);
+        }
+        const typeHint = url.searchParams.get("type");
+        const cacheKey = `${rawAddr}:${typeHint ?? "token"}`;
+        const cached = this.scanCache.get(cacheKey);
+        if (cached && cached.expiresAt > Date.now()) {
+          return jsonRes(cached.payload);
         }
         const apiKey = this.env.COINGECKO_API_KEY;
         if (!apiKey) {
           return jsonRes({ error: "Server missing COINGECKO_API_KEY" }, 503);
         }
 
-        const typeHint = url.searchParams.get("type");
         let resolvedMint = rawAddr;
         let resolvedFromPool: string | null = null;
         let info = typeHint === "pool" ? null : await fetchTokenInfo(apiKey, this.ctx.storage.sql, this.creditCap, rawAddr);
@@ -1440,7 +1497,7 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
           top10HolderPct: info?.top10Pct ?? null,
         });
 
-        return jsonRes({
+        const scanPayload = {
           mint: resolvedMint,
           resolvedFromPool,
           name: info?.name ?? multi?.name ?? "Unknown Token",
@@ -1465,19 +1522,35 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
           token2022Audit: audit,
           attribution: ATTRIBUTION,
           disclaimer: RISK_DISCLAIMER,
+        };
+        if (this.scanCache.size >= SCAN_CACHE_MAX_ENTRIES) {
+          const oldestKey = this.scanCache.keys().next().value;
+          if (oldestKey !== undefined) this.scanCache.delete(oldestKey);
+        }
+        this.scanCache.set(cacheKey, {
+          expiresAt: Date.now() + SCAN_CACHE_TTL_MS,
+          payload: scanPayload,
         });
+        return jsonRes(scanPayload);
       }
 
       if (method === "POST" && path === "/v1/watch") {
         const auth = await this.requireAuth(request);
         if (auth instanceof Response) return auth;
-        const body = (await request.json().catch(() => ({}))) as { pushToken?: string };
+        const body = (await request.json().catch(() => ({}))) as {
+          pushToken?: string;
+          resetToLive?: boolean;
+        };
         const apiKey = this.env.COINGECKO_API_KEY;
         if (!apiKey) return jsonRes({ error: "Server missing COINGECKO_API_KEY" }, 503);
 
+        if (body.resetToLive) {
+          await this.clearSimulatedPortfolio(auth.wallet);
+        }
+
         const nowSec = Math.floor(Date.now() / 1000);
         const [balances, pnl] = await Promise.all([
-          fetchWalletBalances(apiKey, this.ctx.storage.sql, this.creditCap, auth.wallet),
+          fetchWalletBalances(apiKey, this.ctx.storage.sql, this.creditCap, auth.wallet, MIN_WATCH_USD),
           fetchWalletPnl(apiKey, this.ctx.storage.sql, this.creditCap, auth.wallet).catch(() => ({
             totalRealizedPnlUsd: 0,
             totalUnrealizedPnlUsd: 0,
@@ -1612,18 +1685,35 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
         }
 
         const nowMs = Date.now();
-        this.ctx.storage.sql.exec(
-          `INSERT INTO watched_wallets (wallet, push_token, active_foreground_until, updated_at)
-           VALUES (?, ?, ?, ?)
-           ON CONFLICT(wallet) DO UPDATE SET
-             push_token = COALESCE(excluded.push_token, watched_wallets.push_token),
-             active_foreground_until = excluded.active_foreground_until,
-             updated_at = excluded.updated_at`,
-          auth.wallet,
-          body.pushToken ?? null,
-          nowMs + FOREGROUND_IDLE_MS,
-          nowSec,
-        );
+        if (body.resetToLive) {
+          this.ctx.storage.sql.exec(
+            `INSERT INTO watched_wallets (wallet, push_token, portfolio_mode, shadow_wallet, active_foreground_until, updated_at)
+             VALUES (?, ?, 'live', NULL, ?, ?)
+             ON CONFLICT(wallet) DO UPDATE SET
+               push_token = COALESCE(excluded.push_token, watched_wallets.push_token),
+               portfolio_mode = 'live',
+               shadow_wallet = NULL,
+               active_foreground_until = excluded.active_foreground_until,
+               updated_at = excluded.updated_at`,
+            auth.wallet,
+            body.pushToken ?? null,
+            nowMs + FOREGROUND_IDLE_MS,
+            nowSec,
+          );
+        } else {
+          this.ctx.storage.sql.exec(
+            `INSERT INTO watched_wallets (wallet, push_token, active_foreground_until, updated_at)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT(wallet) DO UPDATE SET
+               push_token = COALESCE(excluded.push_token, watched_wallets.push_token),
+               active_foreground_until = excluded.active_foreground_until,
+               updated_at = excluded.updated_at`,
+            auth.wallet,
+            body.pushToken ?? null,
+            nowMs + FOREGROUND_IDLE_MS,
+            nowSec,
+          );
+        }
 
         this.ctx.storage.sql.exec(
           `UPDATE alarm_schedule
@@ -1651,7 +1741,13 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
 
       const summaryMatch = path.match(/^\/v1\/wallet\/([^/]+)\/summary$/);
       if (method === "GET" && summaryMatch) {
-        const wallet = decodeURIComponent(summaryMatch[1]!);
+        const wallet = safeDecodeSegment(summaryMatch[1]!);
+        if (!wallet) {
+          return jsonRes({ error: "Invalid URL encoding" }, 400);
+        }
+        if (!isAddress(wallet)) {
+          return jsonRes({ error: "Invalid Solana base58 address" }, 400);
+        }
         const row = this.ctx.storage.sql
           .exec<{ summary_json: string | null }>(
             "SELECT summary_json FROM watched_wallets WHERE wallet = ?",
@@ -1668,7 +1764,10 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
       if (method === "GET" && positionsMatch) {
         const auth = await this.requireAuth(request);
         if (auth instanceof Response) return auth;
-        const wallet = decodeURIComponent(positionsMatch[1]!);
+        const wallet = safeDecodeSegment(positionsMatch[1]!);
+        if (!wallet) {
+          return jsonRes({ error: "Invalid URL encoding" }, 400);
+        }
         if (wallet !== auth.wallet) {
           return jsonRes({ error: "Forbidden — token wallet mismatch" }, 403);
         }
@@ -1761,10 +1860,10 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
             mint: d.mint,
             symbol: "BONK",
             name: "[DRILL] Fire Drill Position",
-            decimals: 5,
+            decimals: DRILL_SIM_DECIMALS,
             balanceRaw: DRILL_SIM_AMOUNT_RAW,
-            balanceUi: 1,
-            valueUsd: 1,
+            balanceUi: DRILL_SIM_UI,
+            valueUsd: 2,
             priceChange24h: -42.5,
             epoch: d.epoch,
             status: d.shield.status,
@@ -2295,19 +2394,18 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
         const isPortfolioSim = !isDrill && (Boolean(body.isSimulated) || !canBroadcast);
         const isDrillSim = isDrill && (body.drillMode ?? "simulate") === "simulate";
 
-        const outputMint =
-          isDrillSim && target === "Usdc" ? SAFE_HARBOR_MINTS.Usdy : SAFE_HARBOR_MINTS[target];
+        const outputMint = SAFE_HARBOR_MINTS[target];
         const inputMint = isDrillSim ? DRILL_SIM_INPUT_MINT : body.mint;
         const outputMeta = SAFE_HARBOR_META[target];
-        const outputDecimals = isDrillSim && target === "Usdc" ? 6 : outputMeta.decimals;
+        const outputDecimals = outputMeta.decimals;
 
         if (inputMint === outputMint) {
           return jsonRes({ error: "Input token is already the selected Safe Harbor" }, 400);
         }
 
         let amountRaw = DRILL_SIM_AMOUNT_RAW;
-        let inputDecimals = 6;
-        let inputSymbol = isDrillSim ? "USDC" : body.mint.slice(0, 6);
+        let inputDecimals = isDrillSim ? DRILL_SIM_DECIMALS : 6;
+        let inputSymbol = isDrillSim ? "BONK" : body.mint.slice(0, 6);
         if (isPortfolioSim) {
           const row = this.ctx.storage.sql
             .exec<{ balance_raw: string; decimals: number; symbol: string }>(
@@ -2410,8 +2508,7 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
           );
         }
 
-        const outputMint =
-          isDrillSim && target === "Usdc" ? SAFE_HARBOR_MINTS.Usdy : SAFE_HARBOR_MINTS[target];
+        const outputMint = SAFE_HARBOR_MINTS[target];
         const inputMint = isDrillSim ? DRILL_SIM_INPUT_MINT : body.mint;
 
         if (inputMint === outputMint) {
@@ -2468,10 +2565,10 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
           lastValidBlockHeight = swap.lastValidBlockHeight;
           simulation = await simulateUnsignedSwap(this.rpcUrl, swap.swapTransaction);
         } catch (err) {
-          if (!isPortfolioSim) {
+          if (!isAnySim) {
             throw err;
           }
-          // Simulated portfolio wallets do not hold the synthetic/shadow token ATA on-chain;
+          // Simulated drill/portfolio wallets may not hold the token ATA on-chain;
           // the live Jupiter v1 quote above already verified liquidity and route output.
         }
 
@@ -2852,22 +2949,53 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
 
       const shieldMatch = path.match(/^\/v1\/shield\/([^/]+)\/([^/]+)$/);
       if (method === "GET" && shieldMatch) {
-        const wallet = decodeURIComponent(shieldMatch[1]!);
-        const mint = decodeURIComponent(shieldMatch[2]!);
-        const registry = await this.initRegistry();
-        const snap = await Effect.runPromise(registry.get(wallet, mint));
+        const wallet = safeDecodeSegment(shieldMatch[1]!);
+        const mint = safeDecodeSegment(shieldMatch[2]!);
+        if (!wallet || !mint) {
+          return jsonRes({ error: "Invalid URL encoding" }, 400);
+        }
+        if (!isAddress(wallet) || !isAddress(mint)) {
+          return jsonRes({ error: "Invalid Solana base58 address" }, 400);
+        }
+        const row = this.ctx.storage.sql
+          .exec<{ epoch: number; state_json: string; session_uncertain: number }>(
+            `SELECT epoch, state_json, session_uncertain
+             FROM shield_positions
+             WHERE wallet = ? AND mint = ?
+             ORDER BY epoch DESC
+             LIMIT 1`,
+            wallet,
+            mint,
+          )
+          .toArray()[0];
+        if (!row) {
+          return jsonRes(
+            {
+              error: "Shield position not found",
+              wallet,
+              mint,
+              attribution: ATTRIBUTION,
+              disclaimer: RISK_DISCLAIMER,
+            },
+            404,
+          );
+        }
+        const shield = await Effect.runPromise(
+          decodeState(migrateLegacyShieldRow(JSON.parse(row.state_json))),
+        );
         return jsonRes({
-          wallet: snap.wallet,
-          mint: snap.mint,
-          epoch: snap.epoch,
-          status: snap.shield.status,
-          alarm: snap.shield.alarm,
-          alarmAckAt: snap.shield.alarmAckAt,
-          pushCount: snap.shield.pushCount,
-          alertCount: snap.shield.alertCount,
-          ejectTarget: snap.shield.ejectTarget,
-          sessionUncertain: snap.sessionUncertain,
+          wallet,
+          mint,
+          epoch: row.epoch,
+          status: shield.status,
+          alarm: shield.alarm,
+          alarmAckAt: shield.alarmAckAt,
+          pushCount: shield.pushCount,
+          alertCount: shield.alertCount,
+          ejectTarget: shield.ejectTarget,
+          sessionUncertain: row.session_uncertain === 1,
           attribution: ATTRIBUTION,
+          disclaimer: RISK_DISCLAIMER,
         });
       }
 
