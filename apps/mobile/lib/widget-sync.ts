@@ -8,7 +8,10 @@ import { EXIT0_WIDGET_STORAGE_KEY } from '@/widgets/widget-task-handler'
 
 let lastSyncedKey = ''
 
-export async function syncAndroidWidget(summary: WalletShieldSummary): Promise<void> {
+export async function syncAndroidWidget(
+  summary: WalletShieldSummary,
+  options?: { readonly force?: boolean },
+): Promise<void> {
   const widgetData: Exit0WidgetData = {
     status: summary.status,
     pnl24hUsd: summary.pnl24hUsd,
@@ -24,7 +27,7 @@ export async function syncAndroidWidget(summary: WalletShieldSummary): Promise<v
   }
 
   const nextKey = JSON.stringify(widgetData)
-  if (nextKey === lastSyncedKey) return
+  if (!options?.force && nextKey === lastSyncedKey) return
 
   try {
     await AsyncStorage.setItem(EXIT0_WIDGET_STORAGE_KEY, nextKey)

@@ -132,6 +132,10 @@ export interface TokenScanResponse {
     readonly h24VolumeUsd?: number
     readonly m5Buys?: number
     readonly m5Sells?: number
+    readonly h1Buys?: number
+    readonly h1Sells?: number
+    readonly h24Buys?: number
+    readonly h24Sells?: number
     readonly m5VolumeUsd?: number
     readonly holdersSeries?: ReadonlyArray<HolderChartPoint>
     readonly primaryPoolAddress: string | null

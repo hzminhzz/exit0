@@ -235,10 +235,50 @@ export default function TokenScanScreen() {
                 </Text>
               </View>
               <View style={styles.kvRow}>
-                <Text style={styles.kvKey}>5m Order Flow (Buys / Sells)</Text>
-                <Text style={styles.kvVal}>
-                  {data.coingecko.m5Buys ?? 0}B / {data.coingecko.m5Sells ?? 0}S
-                </Text>
+                {(() => {
+                  const m5B = data.coingecko.m5Buys ?? 0
+                  const m5S = data.coingecko.m5Sells ?? 0
+                  const h1B = data.coingecko.h1Buys ?? 0
+                  const h1S = data.coingecko.h1Sells ?? 0
+                  const h24B = data.coingecko.h24Buys ?? 0
+                  const h24S = data.coingecko.h24Sells ?? 0
+                  if (m5B + m5S > 0) {
+                    return (
+                      <>
+                        <Text style={styles.kvKey}>5m Order Flow (Buys / Sells)</Text>
+                        <Text style={styles.kvVal}>
+                          {m5B}B / {m5S}S
+                        </Text>
+                      </>
+                    )
+                  }
+                  if (h1B + h1S > 0) {
+                    return (
+                      <>
+                        <Text style={styles.kvKey}>1h Order Flow (Buys / Sells)</Text>
+                        <Text style={styles.kvVal}>
+                          {h1B}B / {h1S}S
+                        </Text>
+                      </>
+                    )
+                  }
+                  if (h24B + h24S > 0) {
+                    return (
+                      <>
+                        <Text style={styles.kvKey}>24h Order Flow (Buys / Sells)</Text>
+                        <Text style={styles.kvVal}>
+                          {h24B}B / {h24S}S
+                        </Text>
+                      </>
+                    )
+                  }
+                  return (
+                    <>
+                      <Text style={styles.kvKey}>5m Order Flow (Buys / Sells)</Text>
+                      <Text style={styles.kvVal}>Quiet</Text>
+                    </>
+                  )
+                })()}
               </View>
               <View style={styles.kvRow}>
                 <Text style={styles.kvKey}>GT Creation Score</Text>

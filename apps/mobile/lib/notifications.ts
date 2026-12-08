@@ -87,8 +87,10 @@ export async function fireLocalThreatNotification(params: ThreatNotificationPayl
   try {
     const isSiren = params.alarm === 'Siren'
     const scope = params.isDrill ? 'drill' : params.simMode || 'live'
+    const identifier = `exit0-${scope}-${params.mint}`
+    await Notifications.dismissNotificationAsync(identifier).catch(() => {})
     await Notifications.scheduleNotificationAsync({
-      identifier: `exit0-${scope}-${params.mint}`,
+      identifier,
       content: {
         title: params.title,
         body: params.body,
@@ -122,8 +124,12 @@ export async function scheduleLockscreenAlarmTest(params: {
   readonly isSimulated?: boolean
   readonly simMode?: string
 }): Promise<void> {
+  const previousTestId = 'exit0-lockscreen-alarm-test'
+  await Notifications.cancelScheduledNotificationAsync(previousTestId).catch(() => {})
+  await Notifications.dismissNotificationAsync(previousTestId).catch(() => {})
+  const freshId = `${previousTestId}-${Date.now()}`
   await Notifications.scheduleNotificationAsync({
-    identifier: 'exit0-lockscreen-alarm-test',
+    identifier: freshId,
     content: {
       title: `EXIT0 RED SIREN: ${params.symbol}`,
       body: 'Simulated 48% LP drain — tap EJECT NOW → USDC immediately.',

@@ -1,5 +1,20 @@
+import fs from 'node:fs'
+import path from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { buildWidgetEjectUri } from './widget-uri'
+
+describe('Android widget React Compiler guard', () => {
+  it('opts Exit0ShieldWidget and widget-task-handler out of React Compiler memo hooks', () => {
+    const widgetSrc = fs.readFileSync(path.resolve(__dirname, 'Exit0ShieldWidget.tsx'), 'utf8')
+    const handlerSrc = fs.readFileSync(path.resolve(__dirname, 'widget-task-handler.tsx'), 'utf8')
+    expect(widgetSrc.trimStart().startsWith("'use no memo'") || widgetSrc.trimStart().startsWith('"use no memo"')).toBe(
+      true,
+    )
+    expect(
+      handlerSrc.trimStart().startsWith("'use no memo'") || handlerSrc.trimStart().startsWith('"use no memo"'),
+    ).toBe(true)
+  })
+})
 
 describe('buildWidgetEjectUri', () => {
   it('preserves drill flag and strips [DRILL] prefix so Fire Drill deep-link never hits live eject', () => {

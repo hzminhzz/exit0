@@ -186,6 +186,12 @@ export default function ShieldHomeScreen() {
     queryFn: () => fetchWalletPositions(session!.token, session!.wallet),
   })
 
+  useEffect(() => {
+    if (isAppActive && positionsQuery.data?.summary) {
+      void syncAndroidWidget(positionsQuery.data.summary, { force: true })
+    }
+  }, [isAppActive, positionsQuery.data?.summary])
+
   const skrQuery = useQuery({
     queryKey: ['skr-reverse', session?.wallet],
     enabled: Boolean(session?.wallet),

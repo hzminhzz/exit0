@@ -258,6 +258,10 @@ export interface TokenMultiPoolSummary {
   readonly priceChangeH24: number;
   readonly m5Buys: number;
   readonly m5Sells: number;
+  readonly h1Buys: number;
+  readonly h1Sells: number;
+  readonly h24Buys: number;
+  readonly h24Sells: number;
   readonly m5VolumeUsd: number;
   readonly h24VolumeUsd: number;
 }
@@ -281,7 +285,11 @@ export async function fetchTokensMulti(
         h1?: string | number;
         h24?: string | number;
       };
-      transactions?: { m5?: { buys?: number; sells?: number } };
+      transactions?: {
+        m5?: { buys?: number; sells?: number };
+        h1?: { buys?: number; sells?: number };
+        h24?: { buys?: number; sells?: number };
+      };
       volume_usd?: { m5?: string | number; h24?: string | number };
     };
   }
@@ -316,9 +324,28 @@ export async function fetchTokensMulti(
     for (const item of data?.data ?? []) {
       const a = item.attributes;
       if (!a?.address) continue;
-      const topPoolRef = item.relationships?.top_pools?.data?.[0]?.id;
+      const topPoolRefs = item.relationships?.top_pools?.data ?? [];
+      const topPoolRef = topPoolRefs[0]?.id;
       const topPool = topPoolRef ? poolMap.get(topPoolRef) : undefined;
       const pa = topPool?.attributes;
+      let m5Buys = 0;
+      let m5Sells = 0;
+      let h1Buys = 0;
+      let h1Sells = 0;
+      let h24Buys = 0;
+      let h24Sells = 0;
+      let m5VolumeUsd = 0;
+      for (const ref of topPoolRefs) {
+        const pAttrs = ref.id ? poolMap.get(ref.id)?.attributes : undefined;
+        if (!pAttrs) continue;
+        m5Buys += pAttrs.transactions?.m5?.buys ?? 0;
+        m5Sells += pAttrs.transactions?.m5?.sells ?? 0;
+        h1Buys += pAttrs.transactions?.h1?.buys ?? 0;
+        h1Sells += pAttrs.transactions?.h1?.sells ?? 0;
+        h24Buys += pAttrs.transactions?.h24?.buys ?? 0;
+        h24Sells += pAttrs.transactions?.h24?.sells ?? 0;
+        m5VolumeUsd += toNum(pAttrs.volume_usd?.m5);
+      }
       out.set(a.address, {
         mint: a.address,
         symbol: a.symbol || a.address.slice(0, 6),
@@ -334,9 +361,13 @@ export async function fetchTokensMulti(
         priceChangeM15: toNum(pa?.price_change_percentage?.m15),
         priceChangeH1: toNum(pa?.price_change_percentage?.h1),
         priceChangeH24: toNum(pa?.price_change_percentage?.h24),
-        m5Buys: pa?.transactions?.m5?.buys ?? 0,
-        m5Sells: pa?.transactions?.m5?.sells ?? 0,
-        m5VolumeUsd: toNum(pa?.volume_usd?.m5),
+        m5Buys,
+        m5Sells,
+        h1Buys,
+        h1Sells,
+        h24Buys,
+        h24Sells,
+        m5VolumeUsd,
         h24VolumeUsd: toNum(pa?.volume_usd?.h24),
       });
     }
