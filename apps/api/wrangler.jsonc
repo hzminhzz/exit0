@@ -18,6 +18,9 @@
       "new_sqlite_classes": ["Exit0CoordinatorDO"]
     }
   ],
+  "triggers": {
+    "crons": ["*/15 * * * *"]
+  },
   "vars": {
     "PUBLIC_API_ORIGIN": "https://exit0-api.minhvh-coding.workers.dev",
     "JUPITER_API_BASE_URL": "https://lite-api.jup.ag",

@@ -1,7 +1,9 @@
 const CG_PRO_BASE = "https://pro-api.coingecko.com/api/v3";
 
+export type SqlScalar = string | number | ArrayBuffer | null;
+
 export interface SqlLike {
-  exec<T extends Record<string, SqlStorageValue> = Record<string, SqlStorageValue>>(
+  exec<T extends Record<string, SqlScalar> = Record<string, SqlScalar>>(
     query: string,
     ...bindings: unknown[]
   ): {

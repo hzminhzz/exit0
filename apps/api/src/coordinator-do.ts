@@ -71,6 +71,7 @@ export interface WorkerEnv {
   readonly SOLANA_MAINNET_RPC_URL?: string;
   readonly SESSION_SIGNING_SECRET?: string;
   readonly JUPITER_API_KEY?: string;
+  readonly NEON_DATABASE_URL?: string;
 }
 
 const DRILL_DEFAULT_MINT = "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263";
@@ -1456,6 +1457,19 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
   }
 
   override async alarm(): Promise<void> {
+    if (this.env.NEON_DATABASE_URL) {
+      // Automatically retire legacy DO alarms once cut over to Neon Postgres 18 + Cron
+      if (this.cgWs !== null) {
+        try {
+          this.cgWs.close(1000, "migrated-to-neon");
+        } catch {
+          // ignore
+        }
+        this.cgWs = null;
+      }
+      await this.ctx.storage.deleteAlarm();
+      return;
+    }
     const nowMs = Date.now();
     const sched = this.ctx.storage.sql
       .exec<{ next_rest_at: number; next_rpc_at: number; next_ws_idle_at: number }>(

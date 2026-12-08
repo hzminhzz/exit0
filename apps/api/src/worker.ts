@@ -6,6 +6,7 @@ import {
   fetchTokenTrades,
   resolvePoolToBaseMint,
   type SqlLike,
+  type SqlScalar,
 } from "./cf/coingecko.ts";
 import {
   analyzeHoldersSeries,
@@ -15,13 +16,15 @@ import {
   RISK_DISCLAIMER,
 } from "./cf/risk.ts";
 import { inspectMintsBatch } from "./cf/solana.ts";
+import { handleNeonApiRequest, runNeonCronTick } from "./cf/neon-engine.ts";
+import { createNeonSqlClient } from "./cf/neon-sql.ts";
 import { Exit0CoordinatorDO, type WorkerEnv } from "./coordinator-do.ts";
 import { decodeFaviconBytes } from "./favicon-data.ts";
 
 export { Exit0CoordinatorDO };
 
 const NOOP_SQL: SqlLike = {
-  exec<T extends Record<string, SqlStorageValue>>() {
+  exec<T extends Record<string, SqlScalar>>() {
     return {
       one: () => ({ credits_used: 0 } as unknown as T),
       toArray: () => [] as T[],
@@ -308,9 +311,27 @@ export default {
       return withCors(response, corsOrigin);
     }
 
+    if (env.NEON_DATABASE_URL) {
+      const db = createNeonSqlClient(env.NEON_DATABASE_URL);
+      const response = await handleNeonApiRequest(request, env, db, ctx);
+      return withCors(response, corsOrigin);
+    }
+
     const id = env.COORDINATOR.idFromName("global");
     const stub = env.COORDINATOR.get(id);
     const response = await stub.fetch(request);
     return withCors(response, corsOrigin);
+  },
+
+  async scheduled(
+    _controller: ScheduledController,
+    env: WorkerEnv,
+    ctx: ExecutionContext,
+  ): Promise<void> {
+    if (!env.NEON_DATABASE_URL) return;
+    const db = createNeonSqlClient(env.NEON_DATABASE_URL);
+    ctx.waitUntil(
+      runNeonCronTick(db, env).catch(() => undefined),
+    );
   },
 } satisfies ExportedHandler<WorkerEnv>;

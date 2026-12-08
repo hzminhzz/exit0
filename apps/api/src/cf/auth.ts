@@ -1,6 +1,7 @@
 import { getBase58Encoder, isAddress } from "@solana/kit";
 import { verifySignIn } from "@solana/wallet-standard-util";
 import type { SqlLike } from "./coingecko.ts";
+import { asInt, type NeonSqlClient } from "./neon-sql.ts";
 
 export interface IssuedSiwsPayload {
   readonly chainId: "solana:mainnet";
@@ -198,5 +199,110 @@ export async function authenticateRequest(
     sgtMints: JSON.parse(row.sgt_mints_json) as string[],
     watchCap: row.watch_cap,
     expiresAt: row.expires_at,
+  };
+}
+
+export async function issueSiwsNonceNeon(
+  db: NeonSqlClient,
+  publicApiOrigin: string,
+): Promise<IssuedSiwsPayload> {
+  const parsed = new URL(publicApiOrigin);
+  const nowMs = Date.now();
+  const nowSec = Math.floor(nowMs / 1000);
+  const expiresAtSec = nowSec + NONCE_TTL_SECS;
+  const payload: IssuedSiwsPayload = {
+    chainId: "solana:mainnet",
+    domain: parsed.host,
+    uri: publicApiOrigin.replace(/\/+$/, ""),
+    version: "1",
+    nonce: randomHex(16),
+    issuedAt: new Date(nowMs).toISOString(),
+    expirationTime: new Date(nowMs + NONCE_TTL_SECS * 1000).toISOString(),
+    statement: "Sign in to Exit0 Wallet Shield",
+  };
+  await db.transaction([
+    { query: "DELETE FROM siws_nonces WHERE expires_at <= $1", params: [nowSec] },
+    {
+      query: "INSERT INTO siws_nonces (nonce, payload_json, expires_at) VALUES ($1, $2, $3)",
+      params: [payload.nonce, JSON.stringify(payload), expiresAtSec],
+    },
+  ]);
+  return payload;
+}
+
+export async function consumeSiwsNonceNeon(
+  db: NeonSqlClient,
+  nonce: string,
+): Promise<IssuedSiwsPayload | null> {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const res = await db.query<{ payload_json: string }>(
+    "DELETE FROM siws_nonces WHERE nonce = $1 AND expires_at > $2 RETURNING payload_json",
+    [nonce, nowSec],
+  );
+  const raw = res.rows[0]?.payload_json;
+  if (!raw) return null;
+  return JSON.parse(raw) as IssuedSiwsPayload;
+}
+
+export async function createSessionNeon(
+  db: NeonSqlClient,
+  signingSecret: string,
+  wallet: string,
+  seekerVerified: boolean,
+  sgtMints: ReadonlyArray<string>,
+  watchCap: number,
+): Promise<{ readonly token: string; readonly expiresAt: number }> {
+  const rawToken = `e0_${randomHex(32)}`;
+  const tokenHash = await sha256Hex(`${signingSecret}:${rawToken}`);
+  const nowSec = Math.floor(Date.now() / 1000);
+  const expiresAt = nowSec + SESSION_TTL_SECS;
+  await db.transaction([
+    { query: "DELETE FROM sessions WHERE expires_at <= $1", params: [nowSec] },
+    {
+      query: `INSERT INTO sessions (token_hash, wallet, seeker_verified, sgt_mints_json, watch_cap, expires_at, created_at)
+              VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+      params: [
+        tokenHash,
+        wallet,
+        seekerVerified ? 1 : 0,
+        JSON.stringify(sgtMints),
+        watchCap,
+        expiresAt,
+        nowSec,
+      ],
+    },
+  ]);
+  return { token: rawToken, expiresAt };
+}
+
+export async function authenticateRequestNeon(
+  db: NeonSqlClient,
+  signingSecret: string,
+  request: Request,
+): Promise<SessionRecord | null> {
+  const header = request.headers.get("authorization") ?? "";
+  if (!header.startsWith("Bearer ")) return null;
+  const rawToken = header.slice("Bearer ".length).trim();
+  if (!rawToken) return null;
+  const tokenHash = await sha256Hex(`${signingSecret}:${rawToken}`);
+  const nowSec = Math.floor(Date.now() / 1000);
+  const res = await db.query<{
+    wallet: string;
+    seeker_verified: number | string;
+    sgt_mints_json: string;
+    watch_cap: number | string;
+    expires_at: number | string;
+  }>(
+    "SELECT wallet, seeker_verified, sgt_mints_json, watch_cap, expires_at FROM sessions WHERE token_hash = $1 AND expires_at > $2",
+    [tokenHash, nowSec],
+  );
+  const row = res.rows[0];
+  if (!row) return null;
+  return {
+    wallet: row.wallet,
+    seekerVerified: asInt(row.seeker_verified) === 1,
+    sgtMints: JSON.parse(row.sgt_mints_json) as string[],
+    watchCap: asInt(row.watch_cap, 5),
+    expiresAt: asInt(row.expires_at),
   };
 }
