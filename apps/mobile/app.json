@@ -49,7 +49,6 @@
           }
         }
       ],
-      "expo-web-browser",
       [
         "expo-notifications",
         {
@@ -93,21 +92,6 @@
         }
       },
       "eas": {
-        "build": {
-          "experimental": {
-            "ios": {
-              "appExtensions": [
-                {
-                  "targetName": "ShareExtension",
-                  "bundleIdentifier": "undefined.share-extension",
-                  "entitlements": {
-                    "com.apple.security.application-groups": ["group.undefined"]
-                  }
-                }
-              ]
-            }
-          }
-        },
         "projectId": "7d279390-e48a-4554-a025-508b06f0b98e"
       }
     }
