@@ -187,27 +187,29 @@ export default function SandboxTabScreen() {
 
   return (
     <SafeAreaView style={styles.screen} edges={['top']}>
+      {busyMessage || noticeMsg ? (
+        <View style={styles.stickyToastWrap}>
+          {busyMessage ? (
+            <View style={styles.toastInfo}>
+              <ActivityIndicator color={Theme.accent.lime} size="small" />
+              <Text style={styles.toastInfoText}>{busyMessage}</Text>
+            </View>
+          ) : null}
+          {noticeMsg ? (
+            <View style={styles.toastInfo}>
+              <Text style={styles.toastInfoText}>{noticeMsg}</Text>
+              <Pressable testID="dismiss-notice-btn" onPress={() => setNoticeMsg(null)} hitSlop={8}>
+                <Text style={styles.dismissText}>✕</Text>
+              </Pressable>
+            </View>
+          ) : null}
+        </View>
+      ) : null}
       <ScrollView contentContainerStyle={styles.scroll} keyboardShouldPersistTaps="handled">
         <View style={styles.header}>
           <Text style={styles.title}>Sandbox &amp; Drills</Text>
           <Text style={styles.subtitle}>Zero-spend testing modes, Shadow Watch, Fire Drills, and Siren Alarm</Text>
         </View>
-
-        {busyMessage ? (
-          <View style={styles.toastInfo}>
-            <ActivityIndicator color={Theme.accent.lime} size="small" />
-            <Text style={styles.toastInfoText}>{busyMessage}</Text>
-          </View>
-        ) : null}
-
-        {noticeMsg ? (
-          <View style={styles.toastInfo}>
-            <Text style={styles.toastInfoText}>{noticeMsg}</Text>
-            <Pressable testID="dismiss-notice-btn" onPress={() => setNoticeMsg(null)} hitSlop={8}>
-              <Text style={styles.dismissText}>✕</Text>
-            </Pressable>
-          </View>
-        ) : null}
 
         {errorMsg ? (
           <View style={styles.errorBox}>
@@ -525,6 +527,13 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   disconnectBtnText: { color: '#FCA5A5', fontSize: 13, fontWeight: '800' },
+  stickyToastWrap: {
+    paddingHorizontal: 16,
+    paddingTop: 8,
+    paddingBottom: 4,
+    gap: 8,
+    backgroundColor: Theme.bg.canvas,
+  },
   toastInfo: {
     flexDirection: 'row',
     alignItems: 'center',
