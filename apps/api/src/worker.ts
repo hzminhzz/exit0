@@ -1,7 +1,205 @@
+import { isAddress } from "@solana/kit";
+import {
+  fetchTokenHoldersChart,
+  fetchTokenInfo,
+  fetchTokensMulti,
+  fetchTokenTrades,
+  resolvePoolToBaseMint,
+  type SqlLike,
+} from "./cf/coingecko.ts";
+import {
+  analyzeHoldersSeries,
+  analyzeTradeTapeBotSignals,
+  ATTRIBUTION,
+  evaluateThreat,
+  RISK_DISCLAIMER,
+} from "./cf/risk.ts";
+import { inspectMintsBatch } from "./cf/solana.ts";
 import { Exit0CoordinatorDO, type WorkerEnv } from "./coordinator-do.ts";
 import { decodeFaviconBytes } from "./favicon-data.ts";
 
 export { Exit0CoordinatorDO };
+
+const NOOP_SQL: SqlLike = {
+  exec<T extends Record<string, SqlStorageValue>>() {
+    return {
+      one: () => ({ credits_used: 0 } as unknown as T),
+      toArray: () => [] as T[],
+    };
+  },
+};
+
+function safeDecodeSegment(raw: string): string | null {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+}
+
+async function handleStatelessScan(
+  request: Request,
+  url: URL,
+  env: WorkerEnv,
+): Promise<Response> {
+  const rawSegment = url.pathname.slice("/v1/scan/".length);
+  const rawAddr = safeDecodeSegment(rawSegment);
+  if (!rawAddr) {
+    return new Response(JSON.stringify({ error: "Invalid URL encoding" }), {
+      status: 400,
+      headers: { "content-type": "application/json; charset=utf-8" },
+    });
+  }
+  if (!isAddress(rawAddr)) {
+    return new Response(JSON.stringify({ error: "Invalid Solana base58 address" }), {
+      status: 400,
+      headers: { "content-type": "application/json; charset=utf-8" },
+    });
+  }
+  const apiKey = env.COINGECKO_API_KEY;
+  if (!apiKey) {
+    return new Response(JSON.stringify({ error: "Server missing COINGECKO_API_KEY" }), {
+      status: 503,
+      headers: { "content-type": "application/json; charset=utf-8" },
+    });
+  }
+
+  const rpcUrl = env.SOLANA_MAINNET_RPC_URL || "https://api.mainnet-beta.solana.com";
+  const cap = Number.parseInt(env.DAILY_CREDIT_CAP || "20000", 10) || 20000;
+  const typeHint = url.searchParams.get("type");
+
+  let resolvedMint = rawAddr;
+  let resolvedFromPool: string | null = null;
+  let info: Awaited<ReturnType<typeof fetchTokenInfo>> = null;
+  let multiMap: Awaited<ReturnType<typeof fetchTokensMulti>>;
+  let auditMap: Awaited<ReturnType<typeof inspectMintsBatch>>;
+  let holdersSeries: Awaited<ReturnType<typeof fetchTokenHoldersChart>> = [];
+
+  if (typeHint === "pool") {
+    const baseMint = await resolvePoolToBaseMint(apiKey, NOOP_SQL, cap, rawAddr).catch(() => null);
+    if (baseMint && isAddress(baseMint)) {
+      resolvedFromPool = rawAddr;
+      resolvedMint = baseMint;
+    }
+    [info, multiMap, auditMap, holdersSeries] = await Promise.all([
+      fetchTokenInfo(apiKey, NOOP_SQL, cap, resolvedMint).catch(() => null),
+      fetchTokensMulti(apiKey, NOOP_SQL, cap, [resolvedMint]),
+      inspectMintsBatch(rpcUrl, [resolvedMint]),
+      fetchTokenHoldersChart(apiKey, NOOP_SQL, cap, resolvedMint, "7").catch(() => []),
+    ]);
+  } else {
+    [info, multiMap, auditMap, holdersSeries] = await Promise.all([
+      fetchTokenInfo(apiKey, NOOP_SQL, cap, rawAddr).catch(() => null),
+      fetchTokensMulti(apiKey, NOOP_SQL, cap, [rawAddr]),
+      inspectMintsBatch(rpcUrl, [rawAddr]),
+      fetchTokenHoldersChart(apiKey, NOOP_SQL, cap, rawAddr, "7").catch(() => []),
+    ]);
+    if (!info && !multiMap.get(rawAddr)) {
+      const baseMint = await resolvePoolToBaseMint(apiKey, NOOP_SQL, cap, rawAddr).catch(() => null);
+      if (baseMint && isAddress(baseMint)) {
+        resolvedFromPool = rawAddr;
+        resolvedMint = baseMint;
+        [info, multiMap, auditMap, holdersSeries] = await Promise.all([
+          fetchTokenInfo(apiKey, NOOP_SQL, cap, resolvedMint).catch(() => null),
+          fetchTokensMulti(apiKey, NOOP_SQL, cap, [resolvedMint]),
+          inspectMintsBatch(rpcUrl, [resolvedMint]),
+          fetchTokenHoldersChart(apiKey, NOOP_SQL, cap, resolvedMint, "7").catch(() => []),
+        ]);
+      }
+    }
+  }
+
+  const multi = multiMap.get(resolvedMint);
+  const audit = auditMap.get(resolvedMint) ?? null;
+  const holderStats = analyzeHoldersSeries(holdersSeries);
+  const isFreshOrUnverified =
+    (info?.coingeckoCoinId ?? multi?.coingeckoCoinId ?? null) === null ||
+    (info?.gtScoreCreation !== null && info?.gtScoreCreation !== undefined && info.gtScoreCreation < 50);
+  const shouldInspectTape =
+    isFreshOrUnverified &&
+    ((holderStats.frozenDelta4 !== null && holderStats.frozenDelta4 <= 2) ||
+      (holderStats.holderDrawdownPct !== null && holderStats.holderDrawdownPct <= -20) ||
+      info?.gtScoreCreation === 0);
+
+  let rawTradeVolumesUsd: number[] = [];
+  if (shouldInspectTape) {
+    const trades = await fetchTokenTrades(apiKey, NOOP_SQL, cap, resolvedMint, 1500).catch(() => []);
+    rawTradeVolumesUsd = trades.map((t) => t.volumeInUsd);
+  }
+  const tapeStats = analyzeTradeTapeBotSignals(rawTradeVolumesUsd);
+
+  const evalRes = evaluateThreat({
+    mint: resolvedMint,
+    mintAudit: audit,
+    coingeckoCoinId: info?.coingeckoCoinId ?? multi?.coingeckoCoinId ?? null,
+    gtScore: info?.gtScore ?? null,
+    gtScoreCreation: info?.gtScoreCreation ?? null,
+    primaryPoolReserveUsd: multi?.primaryPoolReserveUsd ?? 0,
+    peakPrimaryReserve15mUsd: multi?.primaryPoolReserveUsd ?? 0,
+    totalReserveUsd: multi?.totalReserveUsd ?? 0,
+    peakTotalReserve15mUsd: multi?.totalReserveUsd ?? 0,
+    priceUsd: multi?.priceUsd ?? 0,
+    priceChangeM5Pct: multi?.priceChangeM5 ?? 0,
+    priceChangeM15Pct: multi?.priceChangeM15 ?? 0,
+    priceChange24hPct: multi?.priceChangeH24 ?? 0,
+    h24VolumeUsd: multi?.h24VolumeUsd ?? 0,
+    m5Buys: multi?.m5Buys ?? 0,
+    m5Sells: multi?.m5Sells ?? 0,
+    m5VolumeUsd: multi?.m5VolumeUsd ?? 0,
+    top10HolderPct: info?.top10Pct ?? null,
+    holdersSeries,
+    rawTradeVolumesUsd,
+  });
+
+  const scanPayload = {
+    mint: resolvedMint,
+    resolvedFromPool,
+    name: info?.name ?? multi?.name ?? "Unknown Token",
+    symbol: info?.symbol ?? multi?.symbol ?? resolvedMint.slice(0, 6),
+    imageUrl: info?.imageUrl ?? multi?.imageUrl ?? null,
+    verdict: evalRes.severity,
+    trigger: evalRes.trigger,
+    score: evalRes.score,
+    exempt: evalRes.exempt,
+    reasons: evalRes.reasons,
+    coingecko: {
+      coingeckoCoinId: info?.coingeckoCoinId ?? multi?.coingeckoCoinId ?? null,
+      gtScore: info?.gtScore ?? null,
+      gtScoreCreation: info?.gtScoreCreation ?? null,
+      holdersCount: info?.holdersCount ?? holderStats.currentHolders ?? null,
+      holderDrawdownPct:
+        holderStats.holderDrawdownPct !== null
+          ? Math.round(holderStats.holderDrawdownPct * 10) / 10
+          : null,
+      frozenSybilHolders:
+        isFreshOrUnverified &&
+        holderStats.frozenDelta4 !== null &&
+        holderStats.frozenDelta4 <= 2 &&
+        (holderStats.currentHolders ?? 0) >= 500 &&
+        (multi?.h24VolumeUsd ?? 0) >= 100_000,
+      tradeDustPct: tapeStats.tradeCount > 0 ? Math.round(tapeStats.dustPct * 10) / 10 : null,
+      clipBotDetected: tapeStats.clipBot,
+      top10HolderPct: info?.top10Pct ?? null,
+      priceUsd: multi?.priceUsd ?? 0,
+      priceChangeM5Pct: multi?.priceChangeM5 ?? 0,
+      priceChangeM15Pct: multi?.priceChangeM15 ?? 0,
+      priceChange24hPct: multi?.priceChangeH24 ?? 0,
+      h24VolumeUsd: multi?.h24VolumeUsd ?? 0,
+      primaryPoolAddress: multi?.topPoolAddress ?? null,
+      primaryPoolReserveUsd: multi?.primaryPoolReserveUsd ?? 0,
+      totalReserveUsd: multi?.totalReserveUsd ?? 0,
+    },
+    token2022Audit: audit,
+    attribution: ATTRIBUTION,
+    disclaimer: RISK_DISCLAIMER,
+  };
+
+  void request;
+  return new Response(JSON.stringify(scanPayload), {
+    status: 200,
+    headers: { "content-type": "application/json; charset=utf-8" },
+  });
+}
 
 const FAVICON_BYTES = decodeFaviconBytes();
 
@@ -94,9 +292,7 @@ export default {
         );
       }
 
-      const id = env.COORDINATOR.idFromName("global");
-      const stub = env.COORDINATOR.get(id);
-      const response = await stub.fetch(request);
+      const response = await handleStatelessScan(request, url, env);
       if (response.status === 200) {
         const cacheHeaders = new Headers(response.headers);
         cacheHeaders.set("cache-control", "public, max-age=45");

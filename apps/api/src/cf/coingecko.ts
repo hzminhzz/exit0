@@ -45,16 +45,21 @@ async function cgGetJson<T>(
   cap: number,
   path: string,
   creditCost = 1,
+  timeoutMs?: number,
 ): Promise<{ status: number; data: T | null }> {
   if (!canSpendCredits(sql, cap, creditCost)) {
     throw new Error(`CoinGecko daily credit cap (${cap}) reached`);
   }
-  const res = await fetch(`${CG_PRO_BASE}${path}`, {
+  const init: RequestInit = {
     headers: {
       accept: "application/json",
       "x-cg-pro-api-key": apiKey,
     },
-  });
+  };
+  if (typeof timeoutMs === "number" && timeoutMs > 0 && typeof AbortSignal !== "undefined" && "timeout" in AbortSignal) {
+    init.signal = AbortSignal.timeout(timeoutMs);
+  }
+  const res = await fetch(`${CG_PRO_BASE}${path}`, init);
   recordCredits(sql, creditCost);
   if (res.status === 404) {
     return { status: 404, data: null };
@@ -252,6 +257,7 @@ export interface TokenMultiPoolSummary {
   readonly m5Buys: number;
   readonly m5Sells: number;
   readonly m5VolumeUsd: number;
+  readonly h24VolumeUsd: number;
 }
 
 export async function fetchTokensMulti(
@@ -274,7 +280,7 @@ export async function fetchTokensMulti(
         h24?: string | number;
       };
       transactions?: { m5?: { buys?: number; sells?: number } };
-      volume_usd?: { m5?: string | number };
+      volume_usd?: { m5?: string | number; h24?: string | number };
     };
   }
   interface RawToken {
@@ -329,6 +335,7 @@ export async function fetchTokensMulti(
         m5Buys: pa?.transactions?.m5?.buys ?? 0,
         m5Sells: pa?.transactions?.m5?.sells ?? 0,
         m5VolumeUsd: toNum(pa?.volume_usd?.m5),
+        h24VolumeUsd: toNum(pa?.volume_usd?.h24),
       });
     }
   }
@@ -343,6 +350,7 @@ export interface TokenInfoSummary {
   readonly imageUrl: string | null;
   readonly coingeckoCoinId: string | null;
   readonly gtScore: number | null;
+  readonly gtScoreCreation: number | null;
   readonly holdersCount: number | null;
   readonly top10Pct: number | null;
   readonly mintAuthority: string | null;
@@ -366,6 +374,7 @@ export async function fetchTokenInfo(
         image_url?: string | null;
         coingecko_coin_id?: string | null;
         gt_score?: number | null;
+        gt_score_details?: { creation?: number | null };
         holders?: {
           count?: number;
           distribution_percentage?: { top_10?: string | number };
@@ -387,6 +396,7 @@ export async function fetchTokenInfo(
     imageUrl: a.image_url ?? null,
     coingeckoCoinId: a.coingecko_coin_id ?? null,
     gtScore: typeof a.gt_score === "number" ? a.gt_score : null,
+    gtScoreCreation: typeof a.gt_score_details?.creation === "number" ? a.gt_score_details.creation : null,
     holdersCount: typeof a.holders?.count === "number" ? a.holders.count : null,
     top10Pct: rawTop10 !== undefined && rawTop10 !== null ? toNum(rawTop10) : null,
     mintAuthority: a.mint_authority ?? null,
@@ -419,11 +429,57 @@ export async function fetchTopHolders(
     .map((h) => ({ address: h.address, percentage: toNum(h.percentage) }));
 }
 
+export interface HolderChartPoint {
+  readonly ts: number;
+  readonly count: number;
+}
+
+export async function fetchTokenHoldersChart(
+  apiKey: string,
+  sql: SqlLike,
+  cap: number,
+  mint: string,
+  days: "7" | "30" | "max" = "7",
+): Promise<ReadonlyArray<HolderChartPoint>> {
+  const { status, data } = await cgGetJson<{
+    data?: {
+      attributes?: {
+        token_holders_list?: Array<[string | number, string | number]>;
+      };
+    };
+  }>(
+    apiKey,
+    sql,
+    cap,
+    `/onchain/networks/solana/tokens/${encodeURIComponent(mint)}/holders_chart?days=${days}`,
+  );
+  if (status === 404 || !data?.data?.attributes?.token_holders_list) return [];
+  const points: HolderChartPoint[] = [];
+  for (const row of data.data.attributes.token_holders_list) {
+    if (!Array.isArray(row) || row.length < 2) continue;
+    const rawTs = row[0];
+    let ts = 0;
+    if (typeof rawTs === "number" && Number.isFinite(rawTs)) {
+      ts = rawTs > 1e12 ? Math.floor(rawTs / 1000) : Math.floor(rawTs);
+    } else if (typeof rawTs === "string") {
+      const parsed = Date.parse(rawTs);
+      if (Number.isFinite(parsed)) ts = Math.floor(parsed / 1000);
+    }
+    const count = Math.round(toNum(row[1]));
+    if (ts > 0 && count >= 0) {
+      points.push({ ts, count });
+    }
+  }
+  points.sort((a, b) => a.ts - b.ts);
+  return points;
+}
+
 export async function fetchTokenTrades(
   apiKey: string,
   sql: SqlLike,
   cap: number,
   mint: string,
+  timeoutMs?: number,
 ): Promise<
   ReadonlyArray<{
     readonly kind: string;
@@ -441,7 +497,14 @@ export async function fetchTokenTrades(
         block_timestamp?: string;
       };
     }>;
-  }>(apiKey, sql, cap, `/onchain/networks/solana/tokens/${encodeURIComponent(mint)}/trades`);
+  }>(
+    apiKey,
+    sql,
+    cap,
+    `/onchain/networks/solana/tokens/${encodeURIComponent(mint)}/trades`,
+    1,
+    timeoutMs,
+  );
   if (status === 404 || !data?.data) return [];
   return data.data.map((t) => ({
     kind: t.attributes?.kind ?? "",

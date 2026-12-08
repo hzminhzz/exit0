@@ -29,10 +29,10 @@ import {
 import {
   canSpendCredits,
   fetchSimpleTokenPrices,
+  fetchTokenHoldersChart,
   fetchTokenInfo,
   fetchTokensMulti,
   fetchTokenTrades,
-  fetchTopHolders,
   fetchWalletBalances,
   fetchWalletPnl,
   getTodayCredits,
@@ -41,9 +41,13 @@ import {
 } from "./cf/coingecko.ts";
 import { buildJupiterSwapTx, getJupiterQuote } from "./cf/jupiter.ts";
 import {
+  analyzeHoldersSeries,
+  analyzeTradeTapeBotSignals,
   ATTRIBUTION,
   evaluateThreat,
+  parseRollingSamples,
   RISK_DISCLAIMER,
+  updateRollingWindowSamples,
   type MintSecurityAudit,
 } from "./cf/risk.ts";
 import {
@@ -347,6 +351,7 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
   private nonceIpHits = new Map<string, { windowStart: number; count: number }>();
   private scanCache = new Map<string, { expiresAt: number; payload: unknown }>();
   private wsLiveStats = new Map<string, { bvo: number; svo: number; updatedAt: number }>();
+  private wsEvalLastAt = new Map<string, number>();
 
   constructor(ctx: DurableObjectState, env: WorkerEnv) {
     super(ctx, env);
@@ -363,6 +368,24 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
       }
       if (!cols.includes("shadow_wallet")) {
         this.ctx.storage.sql.exec("ALTER TABLE watched_wallets ADD COLUMN shadow_wallet TEXT");
+      }
+      const telCols = this.ctx.storage.sql
+        .exec<{ name: string }>("PRAGMA table_info(token_telemetry)")
+        .toArray()
+        .map((c) => c.name);
+      const telemetryMigrations: ReadonlyArray<readonly [string, string]> = [
+        ["price_samples_json", "TEXT NOT NULL DEFAULT '[]'"],
+        ["gt_score_creation", "REAL"],
+        ["holder_dd_pct", "REAL"],
+        ["holder_peak_count", "INTEGER"],
+        ["frozen_sybil", "INTEGER NOT NULL DEFAULT 0"],
+        ["holders_checked_at", "INTEGER NOT NULL DEFAULT 0"],
+        ["h24_volume_usd", "REAL NOT NULL DEFAULT 0"],
+      ];
+      for (const [col, def] of telemetryMigrations) {
+        if (!telCols.includes(col)) {
+          this.ctx.storage.sql.exec(`ALTER TABLE token_telemetry ADD COLUMN ${col} ${def}`);
+        }
       }
       await this.initRegistry();
     });
@@ -541,6 +564,8 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
   }
 
   private async scheduleNextAlarm(): Promise<void> {
+    const nowMs = Date.now();
+    const nowSec = Math.floor(nowMs / 1000);
     const sched = this.ctx.storage.sql
       .exec<{ next_rest_at: number; next_rpc_at: number; next_ws_idle_at: number }>(
         "SELECT next_rest_at, next_rpc_at, next_ws_idle_at FROM alarm_schedule WHERE id = 1",
@@ -550,7 +575,8 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
     const quoteRows = this.ctx.storage.sql
       .exec<{ min_exp: number | null }>(
         `SELECT MIN(quote_expires_at) AS min_exp FROM shield_positions
-         WHERE quote_expires_at > 0 AND state_json LIKE '%"status":"Ejecting"%'`,
+         WHERE quote_expires_at > ? AND state_json LIKE '%"status":"Ejecting"%'`,
+        nowSec,
       )
       .toArray();
     const minQuoteExpMs =
@@ -561,12 +587,14 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
     const inflightRows = this.ctx.storage.sql
       .exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM eject_inflight WHERE is_drill = 0")
       .one();
-    const reconcileAtMs = inflightRows.cnt > 0 ? Date.now() + 8_000 : 0;
+    const reconcileAtMs = inflightRows.cnt > 0 ? nowMs + 8_000 : 0;
 
+    // Never schedule an alarm in the past (prevents infinite tight-spin DO row-read exhaustion)
+    const wsIdleCandidate = this.cgWs !== null && sched.next_ws_idle_at > 0 ? sched.next_ws_idle_at : 0;
     const candidates = [
       sched.next_rest_at,
       sched.next_rpc_at,
-      sched.next_ws_idle_at,
+      wsIdleCandidate,
       minQuoteExpMs,
       reconcileAtMs,
     ].filter((ts) => ts > 0);
@@ -576,7 +604,8 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
       return;
     }
 
-    await this.ctx.storage.setAlarm(Math.min(...candidates));
+    const nextAlarmMs = Math.max(Math.min(...candidates), nowMs + 5_000);
+    await this.ctx.storage.setAlarm(nextAlarmMs);
   }
 
   private async ensureOnDemandCoinGeckoWs(
@@ -709,29 +738,50 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
         const totalReserve = typeof msg.tr === "number" ? msg.tr : 0;
         const pp = typeof msg.pp === "number" ? msg.pp : 0;
         const pa = typeof msg.pa === "string" ? msg.pa : null;
+        const prev = this.ctx.storage.sql
+          .exec<{ price_samples_json: string | null }>(
+            "SELECT price_samples_json FROM token_telemetry WHERE mint = ?",
+            mint,
+          )
+          .toArray()[0];
+        const rolling = updateRollingWindowSamples(
+          parseRollingSamples(prev?.price_samples_json),
+          nowSec,
+          price,
+          reserve,
+          totalReserve,
+        );
         this.ctx.storage.sql.exec(
           `UPDATE token_telemetry
            SET price_usd = ?,
-               peak_price_15m = MAX(peak_price_15m, ?),
+               peak_price_15m = ?,
                reserve_usd = ?,
-               peak_reserve_15m = MAX(peak_reserve_15m, ?),
+               peak_reserve_15m = ?,
                total_reserve_usd = ?,
-               peak_total_reserve_15m = MAX(peak_total_reserve_15m, ?),
+               peak_total_reserve_15m = ?,
+               price_samples_json = ?,
                price_change_24h = ?,
                pool_address = COALESCE(?, pool_address),
                updated_at = ?
            WHERE mint = ?`,
           price,
-          price,
+          rolling.peakPrice15mUsd,
           reserve,
-          reserve,
+          rolling.peakPrimaryReserve15mUsd,
           totalReserve,
-          totalReserve,
+          rolling.peakTotalReserve15mUsd,
+          JSON.stringify(rolling.samples),
           pp,
           pa,
           nowSec,
           mint,
         );
+        const nowMs = Date.now();
+        const lastEval = this.wsEvalLastAt.get(mint) ?? 0;
+        if (nowMs - lastEval >= 1_000) {
+          this.wsEvalLastAt.set(mint, nowMs);
+          this.ctx.waitUntil(this.evaluateMintFromWsTick(mint).catch(() => undefined));
+        }
       } else if (ch === "G5" && typeof msg.pa === "string" && typeof msg.m5 === "object" && msg.m5 !== null) {
         const m5 = msg.m5 as { bvo?: number; svo?: number };
         this.wsLiveStats.set(msg.pa, {
@@ -938,23 +988,32 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
           pool_address: string | null;
           coingecko_coin_id: string | null;
           gt_score: number | null;
-          peak_price_15m: number;
+          gt_score_creation: number | null;
           reserve_usd: number;
-          peak_reserve_15m: number;
-          peak_total_reserve_15m: number;
+          price_samples_json: string | null;
+          holder_dd_pct: number | null;
+          holder_peak_count: number | null;
+          frozen_sybil: number;
           mint_audit_json: string | null;
           snapshot_hash: string | null;
           clean_ticks: number;
         }>(
-          `SELECT pool_address, coingecko_coin_id, gt_score, peak_price_15m, reserve_usd,
-                  peak_reserve_15m, peak_total_reserve_15m, mint_audit_json, snapshot_hash, clean_ticks
+          `SELECT pool_address, coingecko_coin_id, gt_score, gt_score_creation, reserve_usd,
+                  price_samples_json, holder_dd_pct, holder_peak_count, frozen_sybil,
+                  mint_audit_json, snapshot_hash, clean_ticks
            FROM token_telemetry WHERE mint = ?`,
           mint,
         )
         .toArray()[0];
 
-      const peakPrice = Math.max(existing?.peak_price_15m ?? 0, p.priceUsd);
-      const peakTotal = Math.max(existing?.peak_total_reserve_15m ?? 0, p.totalReserveUsd);
+      const primaryReserveNow = existing?.reserve_usd || p.totalReserveUsd;
+      const rolling = updateRollingWindowSamples(
+        parseRollingSamples(existing?.price_samples_json),
+        nowSec,
+        p.priceUsd,
+        primaryReserveNow,
+        p.totalReserveUsd,
+      );
       const audit = existing?.mint_audit_json
         ? (JSON.parse(existing.mint_audit_json) as MintSecurityAudit)
         : null;
@@ -965,13 +1024,19 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
         mintAudit: audit,
         coingeckoCoinId: existing?.coingecko_coin_id ?? null,
         gtScore: existing?.gt_score ?? null,
-        primaryPoolReserveUsd: existing?.reserve_usd ?? p.totalReserveUsd,
-        peakPrimaryReserve15mUsd: existing?.peak_reserve_15m ?? peakTotal,
+        gtScoreCreation: existing?.gt_score_creation ?? null,
+        primaryPoolReserveUsd: primaryReserveNow,
+        peakPrimaryReserve15mUsd: rolling.peakPrimaryReserve15mUsd,
         totalReserveUsd: p.totalReserveUsd,
-        peakTotalReserve15mUsd: peakTotal,
+        peakTotalReserve15mUsd: rolling.peakTotalReserve15mUsd,
         priceUsd: p.priceUsd,
-        peakPrice15mUsd: peakPrice,
+        peakPrice5mUsd: rolling.peakPrice5mUsd,
+        peakPrice15mUsd: rolling.peakPrice15mUsd,
         priceChange24hPct: p.h24PriceChangePct,
+        h24VolumeUsd: p.h24VolumeUsd,
+        holderDrawdownPct: existing?.holder_dd_pct ?? null,
+        holderPeakCount: existing?.holder_peak_count ?? null,
+        frozenSybilHolders: existing?.frozen_sybil === 1,
         wsM5BuyVolumeUsd: wsStats?.bvo ?? null,
         wsM5SellVolumeUsd: wsStats?.svo ?? null,
       });
@@ -979,14 +1044,18 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
       const nextCleanTicks = evalRes.severity === "Green" ? (existing?.clean_ticks ?? 0) + 1 : 0;
       this.ctx.storage.sql.exec(
         `UPDATE token_telemetry
-         SET price_usd = ?, peak_price_15m = ?, total_reserve_usd = ?, peak_total_reserve_15m = ?,
-             price_change_24h = ?, clean_ticks = ?, reasons_json = ?, updated_at = ?
+         SET price_usd = ?, peak_price_15m = ?, peak_reserve_15m = ?,
+             total_reserve_usd = ?, peak_total_reserve_15m = ?, price_samples_json = ?,
+             price_change_24h = ?, h24_volume_usd = ?, clean_ticks = ?, reasons_json = ?, updated_at = ?
          WHERE mint = ?`,
         p.priceUsd,
-        peakPrice,
+        rolling.peakPrice15mUsd,
+        rolling.peakPrimaryReserve15mUsd,
         p.totalReserveUsd,
-        peakTotal,
+        rolling.peakTotalReserve15mUsd,
+        JSON.stringify(rolling.samples),
         p.h24PriceChangePct,
+        p.h24VolumeUsd,
         nextCleanTicks,
         JSON.stringify(evalRes.reasons),
         nowSec,
@@ -1073,6 +1142,113 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
     }
   }
 
+  private async evaluateMintFromWsTick(mint: string): Promise<void> {
+    const nowMs = Date.now();
+    const nowSec = Math.floor(nowMs / 1000);
+    const existing = this.ctx.storage.sql
+      .exec<{
+        symbol: string;
+        pool_address: string | null;
+        coingecko_coin_id: string | null;
+        gt_score: number | null;
+        gt_score_creation: number | null;
+        price_usd: number;
+        reserve_usd: number;
+        total_reserve_usd: number;
+        price_change_24h: number;
+        h24_volume_usd: number;
+        price_samples_json: string | null;
+        holder_dd_pct: number | null;
+        holder_peak_count: number | null;
+        frozen_sybil: number;
+        mint_audit_json: string | null;
+      }>(
+        `SELECT symbol, pool_address, coingecko_coin_id, gt_score, gt_score_creation,
+                price_usd, reserve_usd, total_reserve_usd, price_change_24h, h24_volume_usd,
+                price_samples_json, holder_dd_pct, holder_peak_count, frozen_sybil, mint_audit_json
+         FROM token_telemetry WHERE mint = ?`,
+        mint,
+      )
+      .toArray()[0];
+    if (!existing) return;
+
+    const rolling = updateRollingWindowSamples(
+      parseRollingSamples(existing.price_samples_json),
+      nowSec,
+      existing.price_usd,
+      existing.reserve_usd || existing.total_reserve_usd,
+      existing.total_reserve_usd,
+    );
+    const audit = existing.mint_audit_json
+      ? (JSON.parse(existing.mint_audit_json) as MintSecurityAudit)
+      : null;
+    const wsStats = existing.pool_address ? this.wsLiveStats.get(existing.pool_address) : undefined;
+
+    const evalRes = evaluateThreat({
+      mint,
+      mintAudit: audit,
+      coingeckoCoinId: existing.coingecko_coin_id,
+      gtScore: existing.gt_score,
+      gtScoreCreation: existing.gt_score_creation,
+      primaryPoolReserveUsd: existing.reserve_usd || existing.total_reserve_usd,
+      peakPrimaryReserve15mUsd: rolling.peakPrimaryReserve15mUsd,
+      totalReserveUsd: existing.total_reserve_usd,
+      peakTotalReserve15mUsd: rolling.peakTotalReserve15mUsd,
+      priceUsd: existing.price_usd,
+      peakPrice5mUsd: rolling.peakPrice5mUsd,
+      peakPrice15mUsd: rolling.peakPrice15mUsd,
+      priceChange24hPct: existing.price_change_24h,
+      h24VolumeUsd: existing.h24_volume_usd,
+      holderDrawdownPct: existing.holder_dd_pct,
+      holderPeakCount: existing.holder_peak_count,
+      frozenSybilHolders: existing.frozen_sybil === 1,
+      wsM5BuyVolumeUsd: wsStats?.bvo ?? null,
+      wsM5SellVolumeUsd: wsStats?.svo ?? null,
+    });
+
+    if (evalRes.severity === "Green" || evalRes.trigger === "NoTrigger") return;
+
+    this.ctx.storage.sql.exec(
+      "UPDATE token_telemetry SET reasons_json = ?, clean_ticks = 0, updated_at = ? WHERE mint = ?",
+      JSON.stringify(evalRes.reasons),
+      nowSec,
+      mint,
+    );
+
+    const registry = await this.initRegistry();
+    const monitor = authenticateMonitor();
+    const wallets = this.ctx.storage.sql
+      .exec<{ wallet: string }>(
+        `SELECT wallet FROM wallet_holdings
+         WHERE mint = ?
+           AND balance_ui > 0
+           AND wallet IN (SELECT wallet FROM watched_wallets WHERE COALESCE(portfolio_mode, 'live') = 'live')`,
+        mint,
+      )
+      .toArray();
+
+    for (const { wallet } of wallets) {
+      const ev =
+        evalRes.severity === "Red"
+          ? ({ type: "escalateRed", trigger: evalRes.trigger, now: nowSec } as const)
+          : ({ type: "warn", trigger: evalRes.trigger, now: nowSec } as const);
+      const next = await Effect.runPromise(
+        registry.send(wallet, mint, ev, monitor).pipe(Effect.option),
+      );
+      if (next._tag === "Some") {
+        this.persistPosition(next.value);
+        await this.dispatchPushAlert(wallet, {
+          mint,
+          symbol: existing.symbol || mint.slice(0, 6),
+          status: next.value.shield.status,
+          alarm: next.value.shield.alarm,
+          reason: evalRes.reasons[0] ?? `Live ${evalRes.trigger} detected`,
+        });
+        await this.rebuildWalletSummary(wallet);
+      }
+    }
+  }
+
   private async runRpcMintSweep(): Promise<void> {
     const mints = this.getMonitorableMints(Date.now());
     if (mints.length === 0) return;
@@ -1130,21 +1306,88 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
     if (apiKey && canSpendCredits(this.ctx.storage.sql, this.creditCap, 2)) {
       const multi = await fetchTokensMulti(apiKey, this.ctx.storage.sql, this.creditCap, mints);
       for (const [mint, m] of multi.entries()) {
+        const prev = this.ctx.storage.sql
+          .exec<{
+            price_samples_json: string | null;
+            holders_checked_at: number;
+            gt_score_creation: number | null;
+          }>(
+            "SELECT price_samples_json, holders_checked_at, gt_score_creation FROM token_telemetry WHERE mint = ?",
+            mint,
+          )
+          .toArray()[0];
+        const rolling = updateRollingWindowSamples(
+          parseRollingSamples(prev?.price_samples_json),
+          nowSec,
+          m.priceUsd,
+          m.primaryPoolReserveUsd,
+          m.totalReserveUsd,
+        );
         this.ctx.storage.sql.exec(
           `UPDATE token_telemetry
            SET pool_address = COALESCE(?, pool_address),
                reserve_usd = ?,
-               peak_reserve_15m = MAX(peak_reserve_15m, ?),
+               peak_reserve_15m = ?,
+               total_reserve_usd = ?,
+               peak_total_reserve_15m = ?,
+               price_samples_json = ?,
+               h24_volume_usd = ?,
                coingecko_coin_id = COALESCE(?, coingecko_coin_id),
                updated_at = ?
            WHERE mint = ?`,
           m.topPoolAddress,
           m.primaryPoolReserveUsd,
-          m.primaryPoolReserveUsd,
+          rolling.peakPrimaryReserve15mUsd,
+          m.totalReserveUsd,
+          rolling.peakTotalReserve15mUsd,
+          JSON.stringify(rolling.samples),
+          m.h24VolumeUsd,
           m.coingeckoCoinId,
           nowSec,
           mint,
         );
+
+        // Stage 1 slow-cadence (15m) holder-exodus & Sybil wash-farm check (<= 96 credits/day/mint)
+        const staleHolders = nowSec - (prev?.holders_checked_at ?? 0) >= 900;
+        if (staleHolders && canSpendCredits(this.ctx.storage.sql, this.creditCap, 2)) {
+          const holdersSeries = await fetchTokenHoldersChart(
+            apiKey,
+            this.ctx.storage.sql,
+            this.creditCap,
+            mint,
+            "7",
+          ).catch(() => []);
+          const hStats = analyzeHoldersSeries(holdersSeries);
+          const isFresh = prev?.gt_score_creation === null || prev?.gt_score_creation === undefined || prev.gt_score_creation < 50;
+          const looksFrozen =
+            isFresh &&
+            hStats.frozenDelta4 !== null &&
+            hStats.frozenDelta4 <= 2 &&
+            (hStats.currentHolders ?? 0) >= 500 &&
+            m.h24VolumeUsd >= 100_000;
+          let confirmedSybil = false;
+          if (looksFrozen && canSpendCredits(this.ctx.storage.sql, this.creditCap, 1)) {
+            const trades = await fetchTokenTrades(
+              apiKey,
+              this.ctx.storage.sql,
+              this.creditCap,
+              mint,
+              1500,
+            ).catch(() => []);
+            const tape = analyzeTradeTapeBotSignals(trades.map((t) => t.volumeInUsd));
+            confirmedSybil = tape.tradeCount >= 50 && (tape.dustPct >= 85 || tape.clipBot);
+          }
+          this.ctx.storage.sql.exec(
+            `UPDATE token_telemetry
+             SET holder_dd_pct = ?, holder_peak_count = ?, frozen_sybil = ?, holders_checked_at = ?
+             WHERE mint = ?`,
+            hStats.holderDrawdownPct,
+            hStats.peakHolders,
+            confirmedSybil ? 1 : 0,
+            nowSec,
+            mint,
+          );
+        }
       }
     }
   }
@@ -1223,12 +1466,42 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
     const hasFg = this.hasActiveForeground(nowMs);
     const hasWork = this.getMonitorableMints(nowMs).length > 0;
     if (
-      this.cgWs !== null &&
-      ((sched.next_ws_idle_at > 0 && nowMs >= sched.next_ws_idle_at) ||
-        (!hasFg && sched.next_ws_idle_at === 0) ||
-        (!hasFg && !hasWork))
+      (this.cgWs !== null &&
+        ((sched.next_ws_idle_at > 0 && nowMs >= sched.next_ws_idle_at) ||
+          (!hasFg && sched.next_ws_idle_at === 0) ||
+          (!hasFg && !hasWork))) ||
+      (this.cgWs === null && sched.next_ws_idle_at > 0 && nowMs >= sched.next_ws_idle_at)
     ) {
       this.closeCoinGeckoWs("idle-sleep");
+    }
+
+    // Clear stale expired quotes from shield_positions so they never linger or spin alarms
+    const nowSec = Math.floor(nowMs / 1000);
+    const expiredQuotes = this.ctx.storage.sql
+      .exec<{ wallet: string; mint: string }>(
+        `SELECT DISTINCT wallet, mint FROM shield_positions
+         WHERE quote_expires_at > 0 AND quote_expires_at <= ?
+           AND state_json LIKE '%"status":"Ejecting"%'`,
+        nowSec,
+      )
+      .toArray();
+    if (expiredQuotes.length > 0) {
+      const registry = await this.initRegistry();
+      const system = authenticateSystem();
+      for (const { wallet, mint } of expiredQuotes) {
+        const next = await Effect.runPromise(
+          registry.send(wallet, mint, { type: "abortEject", now: nowSec }, system).pipe(Effect.option),
+        );
+        if (next._tag === "Some") {
+          this.persistPosition(next.value);
+        }
+        this.ctx.storage.sql.exec(
+          "UPDATE shield_positions SET quote_expires_at = 0 WHERE wallet = ? AND mint = ? AND quote_expires_at <= ?",
+          wallet,
+          mint,
+          nowSec,
+        );
+      }
     }
 
     if (sched.next_rest_at > 0 && nowMs >= sched.next_rest_at) {
@@ -1652,6 +1925,7 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
         let info: Awaited<ReturnType<typeof fetchTokenInfo>> = null;
         let multiMap: Awaited<ReturnType<typeof fetchTokensMulti>>;
         let auditMap: Awaited<ReturnType<typeof inspectMintsBatch>>;
+        let holdersSeries: Awaited<ReturnType<typeof fetchTokenHoldersChart>> = [];
 
         if (typeHint === "pool") {
           const baseMint = await resolvePoolToBaseMint(apiKey, this.ctx.storage.sql, this.creditCap, rawAddr);
@@ -1659,17 +1933,19 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
             resolvedFromPool = rawAddr;
             resolvedMint = baseMint;
           }
-          [info, multiMap, auditMap] = await Promise.all([
+          [info, multiMap, auditMap, holdersSeries] = await Promise.all([
             fetchTokenInfo(apiKey, this.ctx.storage.sql, this.creditCap, resolvedMint).catch(() => null),
             fetchTokensMulti(apiKey, this.ctx.storage.sql, this.creditCap, [resolvedMint]),
             inspectMintsBatch(this.rpcUrl, [resolvedMint]),
+            fetchTokenHoldersChart(apiKey, this.ctx.storage.sql, this.creditCap, resolvedMint, "7").catch(() => []),
           ]);
         } else {
-          // Parallelize token info + market multi + Token-2022 RPC in one round-trip
-          [info, multiMap, auditMap] = await Promise.all([
+          // Parallelize token info + market multi + Token-2022 RPC + Stage 1 holders chart in one round-trip
+          [info, multiMap, auditMap, holdersSeries] = await Promise.all([
             fetchTokenInfo(apiKey, this.ctx.storage.sql, this.creditCap, rawAddr).catch(() => null),
             fetchTokensMulti(apiKey, this.ctx.storage.sql, this.creditCap, [rawAddr]),
             inspectMintsBatch(this.rpcUrl, [rawAddr]),
+            fetchTokenHoldersChart(apiKey, this.ctx.storage.sql, this.creditCap, rawAddr, "7").catch(() => []),
           ]);
 
           if (!info && !multiMap.get(rawAddr)) {
@@ -1677,10 +1953,11 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
             if (baseMint && isAddress(baseMint)) {
               resolvedFromPool = rawAddr;
               resolvedMint = baseMint;
-              [info, multiMap, auditMap] = await Promise.all([
+              [info, multiMap, auditMap, holdersSeries] = await Promise.all([
                 fetchTokenInfo(apiKey, this.ctx.storage.sql, this.creditCap, resolvedMint).catch(() => null),
                 fetchTokensMulti(apiKey, this.ctx.storage.sql, this.creditCap, [resolvedMint]),
                 inspectMintsBatch(this.rpcUrl, [resolvedMint]),
+                fetchTokenHoldersChart(apiKey, this.ctx.storage.sql, this.creditCap, resolvedMint, "7").catch(() => []),
               ]);
             }
           }
@@ -1688,37 +1965,51 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
 
         const multi = multiMap.get(resolvedMint);
         const audit = auditMap.get(resolvedMint) ?? null;
+        const holderStats = analyzeHoldersSeries(holdersSeries);
+        const isFreshOrUnverified =
+          (info?.coingeckoCoinId ?? multi?.coingeckoCoinId ?? null) === null ||
+          (info?.gtScoreCreation !== null && info?.gtScoreCreation !== undefined && info.gtScoreCreation < 50);
+        const shouldInspectTape =
+          isFreshOrUnverified &&
+          ((holderStats.frozenDelta4 !== null && holderStats.frozenDelta4 <= 2) ||
+            (holderStats.holderDrawdownPct !== null && holderStats.holderDrawdownPct <= -20) ||
+            info?.gtScoreCreation === 0);
 
-        let maxSingleSellUsd = 0;
-        if (multi && multi.m5Sells >= 10 && multi.m5Sells >= 3 * Math.max(multi.m5Buys, 1)) {
-          const [trades, topHolders] = await Promise.all([
-            fetchTokenTrades(apiKey, this.ctx.storage.sql, this.creditCap, resolvedMint).catch(() => []),
-            fetchTopHolders(apiKey, this.ctx.storage.sql, this.creditCap, resolvedMint).catch(() => []),
-          ]);
-          const topSet = new Set(topHolders.map((h) => h.address));
-          for (const t of trades) {
-            if (t.kind === "sell" && (topSet.has(t.txFromAddress) || t.volumeInUsd > maxSingleSellUsd)) {
-              maxSingleSellUsd = Math.max(maxSingleSellUsd, t.volumeInUsd);
-            }
-          }
+        let rawTradeVolumesUsd: number[] = [];
+        if (shouldInspectTape) {
+          // Strictly timeout-bounded (1.5s) so high-tx pools never stall Scan UX
+          const trades = await fetchTokenTrades(
+            apiKey,
+            this.ctx.storage.sql,
+            this.creditCap,
+            resolvedMint,
+            1500,
+          ).catch(() => []);
+          rawTradeVolumesUsd = trades.map((t) => t.volumeInUsd);
         }
+        const tapeStats = analyzeTradeTapeBotSignals(rawTradeVolumesUsd);
 
         const evalRes = evaluateThreat({
           mint: resolvedMint,
           mintAudit: audit,
           coingeckoCoinId: info?.coingeckoCoinId ?? multi?.coingeckoCoinId ?? null,
           gtScore: info?.gtScore ?? null,
+          gtScoreCreation: info?.gtScoreCreation ?? null,
           primaryPoolReserveUsd: multi?.primaryPoolReserveUsd ?? 0,
           peakPrimaryReserve15mUsd: multi?.primaryPoolReserveUsd ?? 0,
           totalReserveUsd: multi?.totalReserveUsd ?? 0,
           peakTotalReserve15mUsd: multi?.totalReserveUsd ?? 0,
           priceUsd: multi?.priceUsd ?? 0,
+          priceChangeM5Pct: multi?.priceChangeM5 ?? 0,
+          priceChangeM15Pct: multi?.priceChangeM15 ?? 0,
           priceChange24hPct: multi?.priceChangeH24 ?? 0,
+          h24VolumeUsd: multi?.h24VolumeUsd ?? 0,
           m5Buys: multi?.m5Buys ?? 0,
           m5Sells: multi?.m5Sells ?? 0,
           m5VolumeUsd: multi?.m5VolumeUsd ?? 0,
-          maxSingleSellUsd,
           top10HolderPct: info?.top10Pct ?? null,
+          holdersSeries,
+          rawTradeVolumesUsd,
         });
 
         const scanPayload = {
@@ -1735,10 +2026,26 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
           coingecko: {
             coingeckoCoinId: info?.coingeckoCoinId ?? multi?.coingeckoCoinId ?? null,
             gtScore: info?.gtScore ?? null,
-            holdersCount: info?.holdersCount ?? null,
+            gtScoreCreation: info?.gtScoreCreation ?? null,
+            holdersCount: info?.holdersCount ?? holderStats.currentHolders ?? null,
+            holderDrawdownPct:
+              holderStats.holderDrawdownPct !== null
+                ? Math.round(holderStats.holderDrawdownPct * 10) / 10
+                : null,
+            frozenSybilHolders:
+              isFreshOrUnverified &&
+              holderStats.frozenDelta4 !== null &&
+              holderStats.frozenDelta4 <= 2 &&
+              (holderStats.currentHolders ?? 0) >= 500 &&
+              (multi?.h24VolumeUsd ?? 0) >= 100_000,
+            tradeDustPct: tapeStats.tradeCount > 0 ? Math.round(tapeStats.dustPct * 10) / 10 : null,
+            clipBotDetected: tapeStats.clipBot,
             top10HolderPct: info?.top10Pct ?? null,
             priceUsd: multi?.priceUsd ?? 0,
+            priceChangeM5Pct: multi?.priceChangeM5 ?? 0,
+            priceChangeM15Pct: multi?.priceChangeM15 ?? 0,
             priceChange24hPct: multi?.priceChangeH24 ?? 0,
+            h24VolumeUsd: multi?.h24VolumeUsd ?? 0,
             primaryPoolAddress: multi?.topPoolAddress ?? null,
             primaryPoolReserveUsd: multi?.primaryPoolReserveUsd ?? 0,
             totalReserveUsd: multi?.totalReserveUsd ?? 0,
@@ -1829,16 +2136,37 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
 
             const multi = multiMap.get(h.mint);
             const audit = auditMap.get(h.mint) ?? null;
+            const prevTel = this.ctx.storage.sql
+              .exec<{ price_samples_json: string | null }>(
+                "SELECT price_samples_json FROM token_telemetry WHERE mint = ?",
+                h.mint,
+              )
+              .toArray()[0];
+            const watchPrice = multi?.priceUsd ?? h.priceUsd;
+            const watchPrimaryRes = multi?.primaryPoolReserveUsd ?? h.reserveInUsd;
+            const watchTotalRes = multi?.totalReserveUsd ?? h.reserveInUsd;
+            const watchRolling = updateRollingWindowSamples(
+              parseRollingSamples(prevTel?.price_samples_json),
+              nowSec,
+              watchPrice,
+              watchPrimaryRes,
+              watchTotalRes,
+            );
             const evalRes = evaluateThreat({
               mint: h.mint,
               mintAudit: audit,
               coingeckoCoinId: multi?.coingeckoCoinId ?? null,
-              primaryPoolReserveUsd: multi?.primaryPoolReserveUsd ?? h.reserveInUsd,
-              peakPrimaryReserve15mUsd: multi?.primaryPoolReserveUsd ?? h.reserveInUsd,
-              totalReserveUsd: multi?.totalReserveUsd ?? h.reserveInUsd,
-              peakTotalReserve15mUsd: multi?.totalReserveUsd ?? h.reserveInUsd,
-              priceUsd: multi?.priceUsd ?? h.priceUsd,
+              primaryPoolReserveUsd: watchPrimaryRes,
+              peakPrimaryReserve15mUsd: watchRolling.peakPrimaryReserve15mUsd,
+              totalReserveUsd: watchTotalRes,
+              peakTotalReserve15mUsd: watchRolling.peakTotalReserve15mUsd,
+              priceUsd: watchPrice,
+              peakPrice5mUsd: watchRolling.peakPrice5mUsd,
+              peakPrice15mUsd: watchRolling.peakPrice15mUsd,
+              priceChangeM5Pct: multi?.priceChangeM5 ?? 0,
+              priceChangeM15Pct: multi?.priceChangeM15 ?? 0,
               priceChange24hPct: multi?.priceChangeH24 ?? h.priceChange24h,
+              h24VolumeUsd: multi?.h24VolumeUsd ?? 0,
               m5Buys: multi?.m5Buys ?? 0,
               m5Sells: multi?.m5Sells ?? 0,
               m5VolumeUsd: multi?.m5VolumeUsd ?? 0,
@@ -1848,9 +2176,9 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
               `INSERT INTO token_telemetry
                 (mint, symbol, name, decimals, image_url, coingecko_coin_id, pool_address,
                  price_usd, peak_price_15m, reserve_usd, peak_reserve_15m, total_reserve_usd,
-                 peak_total_reserve_15m, price_change_24h, mint_audit_json, snapshot_hash,
-                 clean_ticks, reasons_json, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+                 peak_total_reserve_15m, price_samples_json, price_change_24h, h24_volume_usd,
+                 mint_audit_json, snapshot_hash, clean_ticks, reasons_json, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
                ON CONFLICT(mint) DO UPDATE SET
                  symbol = excluded.symbol,
                  name = excluded.name,
@@ -1858,12 +2186,14 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
                  coingecko_coin_id = COALESCE(excluded.coingecko_coin_id, token_telemetry.coingecko_coin_id),
                  pool_address = COALESCE(excluded.pool_address, token_telemetry.pool_address),
                  price_usd = excluded.price_usd,
-                 peak_price_15m = MAX(token_telemetry.peak_price_15m, excluded.price_usd),
+                 peak_price_15m = excluded.peak_price_15m,
                  reserve_usd = excluded.reserve_usd,
-                 peak_reserve_15m = MAX(token_telemetry.peak_reserve_15m, excluded.reserve_usd),
+                 peak_reserve_15m = excluded.peak_reserve_15m,
                  total_reserve_usd = excluded.total_reserve_usd,
-                 peak_total_reserve_15m = MAX(token_telemetry.peak_total_reserve_15m, excluded.total_reserve_usd),
+                 peak_total_reserve_15m = excluded.peak_total_reserve_15m,
+                 price_samples_json = excluded.price_samples_json,
                  price_change_24h = excluded.price_change_24h,
+                 h24_volume_usd = excluded.h24_volume_usd,
                  mint_audit_json = excluded.mint_audit_json,
                  snapshot_hash = excluded.snapshot_hash,
                  reasons_json = excluded.reasons_json,
@@ -1875,13 +2205,15 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
               multi?.imageUrl ?? null,
               multi?.coingeckoCoinId ?? null,
               multi?.topPoolAddress ?? null,
-              multi?.priceUsd ?? h.priceUsd,
-              multi?.priceUsd ?? h.priceUsd,
-              multi?.primaryPoolReserveUsd ?? h.reserveInUsd,
-              multi?.primaryPoolReserveUsd ?? h.reserveInUsd,
-              multi?.totalReserveUsd ?? h.reserveInUsd,
-              multi?.totalReserveUsd ?? h.reserveInUsd,
+              watchPrice,
+              watchRolling.peakPrice15mUsd,
+              watchPrimaryRes,
+              watchRolling.peakPrimaryReserve15mUsd,
+              watchTotalRes,
+              watchRolling.peakTotalReserve15mUsd,
+              JSON.stringify(watchRolling.samples),
               multi?.priceChangeH24 ?? h.priceChange24h,
+              multi?.h24VolumeUsd ?? 0,
               audit ? JSON.stringify(audit) : null,
               audit?.snapshotHash ?? null,
               JSON.stringify(evalRes.reasons),
@@ -2262,7 +2594,10 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
               totalReserveUsd: multi?.totalReserveUsd ?? h.reserveInUsd,
               peakTotalReserve15mUsd: multi?.totalReserveUsd ?? h.reserveInUsd,
               priceUsd: multi?.priceUsd ?? h.priceUsd,
+              priceChangeM5Pct: multi?.priceChangeM5 ?? 0,
+              priceChangeM15Pct: multi?.priceChangeM15 ?? 0,
               priceChange24hPct: multi?.priceChangeH24 ?? h.priceChange24h,
+              h24VolumeUsd: multi?.h24VolumeUsd ?? 0,
               m5Buys: multi?.m5Buys ?? 0,
               m5Sells: multi?.m5Sells ?? 0,
               m5VolumeUsd: multi?.m5VolumeUsd ?? 0,
