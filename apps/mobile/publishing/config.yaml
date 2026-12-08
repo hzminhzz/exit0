@@ -18,6 +18,14 @@ app:
       uri: ./assets/icon-512.png
     - purpose: banner
       uri: ./assets/banner-1200x600.png
+    - purpose: screenshot
+      uri: ./assets/screenshots/01-shield-siren.png
+    - purpose: screenshot
+      uri: ./assets/screenshots/02-rwa-token-audit.png
+    - purpose: screenshot
+      uri: ./assets/screenshots/03-stage12-prerug.png
+    - purpose: screenshot
+      uri: ./assets/screenshots/04-slide-to-eject.png
 release:
   catalog:
     en-US:

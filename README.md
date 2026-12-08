@@ -13,7 +13,11 @@ Exit0 is a native, non-custodial Android emergency wallet shield built for Solan
 
 ## Screenshots
 
-> *Capture 2–4 device screenshots / Slide-to-Eject GIF from the final signed Release APK into `docs/screenshots/` before final submission.*
+Captured directly from the standalone `v1.0.0` (`versionCode 6`) signed Release APK running on Android 15 (zero dev server):
+
+| Wallet Shield & Active RED Siren | CoinGecko Verified RWA & 7d Sparkline | Stage 1/2 Pre-Rug & Token-2022 Audit | Live Jupiter v1 Slide-to-Eject |
+| :---: | :---: | :---: | :---: |
+| ![Wallet Shield & RED Siren](docs/screenshots/01-shield-siren.png) | ![TSLAx Token Audit & 7d Sparkline](docs/screenshots/02-rwa-token-audit.png) | ![Stage 1/2 Pre-Rug Intelligence](docs/screenshots/03-stage12-prerug.png) | ![Emergency Slide-to-Eject](docs/screenshots/04-slide-to-eject.png) |
 
 ## Core Domain Terms
 
