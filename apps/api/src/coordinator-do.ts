@@ -1297,6 +1297,207 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
     return session;
   }
 
+  private async buildPositionsPayload(
+    auth: SessionRecord,
+    wallet: string,
+    opts?: { readonly touchForeground?: boolean; readonly forceSummary?: boolean },
+  ) {
+    const nowMs = Date.now();
+    const walletRow = this.ctx.storage.sql
+      .exec<{
+        portfolio_mode: string | null;
+        shadow_wallet: string | null;
+        active_foreground_until: number;
+        summary_json: string | null;
+      }>(
+        "SELECT portfolio_mode, shadow_wallet, active_foreground_until, summary_json FROM watched_wallets WHERE wallet = ?",
+        wallet,
+      )
+      .toArray()[0];
+
+    const rawMode = walletRow?.portfolio_mode;
+    const portfolioMode: PortfolioMode =
+      rawMode === "synthetic" || rawMode === "shadow" ? rawMode : "live";
+    const shadowWallet = walletRow?.shadow_wallet ?? null;
+
+    if (opts?.touchForeground) {
+      // Throttle foreground heartbeat writes to at most once every ~45s
+      if ((walletRow?.active_foreground_until ?? 0) < nowMs + 75_000) {
+        this.ctx.storage.sql.exec(
+          "UPDATE watched_wallets SET active_foreground_until = ? WHERE wallet = ?",
+          nowMs + FOREGROUND_IDLE_MS,
+          wallet,
+        );
+      }
+      const schedRow = this.ctx.storage.sql
+        .exec<{ next_rest_at: number }>("SELECT next_rest_at FROM alarm_schedule WHERE id = 1")
+        .one();
+      if (schedRow.next_rest_at === 0) {
+        await this.rearmAlarmsIfSleeping(nowMs);
+      }
+    }
+
+    const isSimMode = portfolioMode !== "live";
+    const activeKey = isSimMode ? `sim:${wallet}` : wallet;
+
+    const registry = await this.initRegistry();
+    const holdings = this.ctx.storage.sql
+      .exec<{
+        mint: string;
+        symbol: string;
+        name: string;
+        decimals: number;
+        balance_raw: string;
+        balance_ui: number;
+        value_usd: number;
+        price_change_24h: number;
+        is_exempt: number;
+        image_url: string | null;
+        pool_address: string | null;
+        reserve_usd: number | null;
+        reasons_json: string | null;
+        mint_audit_json: string | null;
+      }>(
+        `SELECT h.mint, h.symbol, h.name, h.decimals, h.balance_raw, h.balance_ui,
+                h.value_usd, h.price_change_24h, h.is_exempt,
+                t.image_url, t.pool_address, t.reserve_usd, t.reasons_json, t.mint_audit_json
+         FROM wallet_holdings h
+         LEFT JOIN token_telemetry t ON t.mint = h.mint
+         WHERE h.wallet = ?
+         ORDER BY h.value_usd DESC`,
+        activeKey,
+      )
+      .toArray();
+
+    const nonExemptHoldings = holdings.filter((h) => h.is_exempt === 0);
+    const safeHarbors = holdings
+      .filter((h) => h.is_exempt === 1)
+      .map((h) => ({
+        mint: h.mint,
+        symbol: h.symbol,
+        name: h.name,
+        balance_ui: h.balance_ui,
+        value_usd: h.value_usd,
+        image_url: h.image_url,
+      }));
+
+    const wsMints: string[] = [];
+    const wsPools: string[] = [];
+    const positions = [];
+
+    for (const h of nonExemptHoldings) {
+      const snap = await Effect.runPromise(registry.get(activeKey, h.mint));
+      if (snap.shield.status !== "Ejected") {
+        wsMints.push(h.mint);
+        if (h.pool_address) wsPools.push(h.pool_address);
+      }
+
+      positions.push({
+        wallet: activeKey,
+        mint: h.mint,
+        symbol: h.symbol,
+        name: h.name,
+        imageUrl: h.image_url ?? null,
+        decimals: h.decimals,
+        balanceRaw: h.balance_raw,
+        balanceUi: h.balance_ui,
+        valueUsd: h.value_usd,
+        priceChange24h: h.price_change_24h,
+        epoch: snap.epoch,
+        status: snap.shield.status,
+        alarm: snap.shield.alarm,
+        alarmAckAt: snap.shield.alarmAckAt,
+        pushCount: snap.shield.pushCount,
+        lastTrigger: snap.shield.lastTrigger,
+        alertCount: snap.shield.alertCount,
+        ejectTarget: snap.shield.ejectTarget,
+        quoteExpiresAt: snap.shield.quoteExpiresAt,
+        sessionUncertain: snap.sessionUncertain,
+        reserveUsd: h.reserve_usd ?? 0,
+        reasons: h.reasons_json ? (JSON.parse(h.reasons_json) as string[]) : [],
+        token2022Flags: h.mint_audit_json
+          ? (JSON.parse(h.mint_audit_json) as MintSecurityAudit).flags
+          : [],
+        isDrill: false,
+        isSimulated: isSimMode,
+        simMode: isSimMode ? portfolioMode : undefined,
+      });
+    }
+
+    const drillList = isSimMode ? [] : await Effect.runPromise(registry.listForWallet(`drill:${wallet}`));
+    for (const d of drillList) {
+      positions.unshift({
+        wallet: d.wallet,
+        mint: d.mint,
+        symbol: "BONK",
+        name: "[DRILL] Fire Drill Position",
+        imageUrl: null,
+        decimals: DRILL_SIM_DECIMALS,
+        balanceRaw: DRILL_SIM_AMOUNT_RAW,
+        balanceUi: DRILL_SIM_UI,
+        valueUsd: 2,
+        priceChange24h: -42.5,
+        epoch: d.epoch,
+        status: d.shield.status,
+        alarm: d.shield.alarm,
+        alarmAckAt: d.shield.alarmAckAt,
+        pushCount: d.shield.pushCount,
+        lastTrigger: d.shield.lastTrigger,
+        alertCount: d.shield.alertCount,
+        ejectTarget: d.shield.ejectTarget,
+        quoteExpiresAt: d.shield.quoteExpiresAt,
+        sessionUncertain: d.sessionUncertain,
+        reserveUsd: 185000,
+        reasons: ["[DRILL] Simulated 48% primary LP drain — tap Slide-to-Eject"],
+        token2022Flags: ["SimulatedLpDrain"],
+        isDrill: true,
+        isSimulated: true,
+        simMode: undefined,
+      });
+    }
+
+    if (wsMints.length > 0) {
+      this.ctx.waitUntil(
+        this.ensureOnDemandCoinGeckoWs(wsMints, wsPools, FOREGROUND_IDLE_MS).catch(() => undefined),
+      );
+    } else if (this.cgWs !== null && this.getMonitorableMints(nowMs).length === 0) {
+      this.closeCoinGeckoWs("no-mints");
+    }
+
+    positions.sort((a, b) => (STATUS_RANK[b.status] ?? 0) - (STATUS_RANK[a.status] ?? 0));
+    const sirenPos = positions.find((p) => p.alarm === "Siren") ?? null;
+    const activeSiren = sirenPos
+      ? {
+          mint: sirenPos.mint,
+          symbol: sirenPos.symbol,
+          reason: sirenPos.reasons[0] ?? `Critical ${sirenPos.lastTrigger} alert`,
+          isDrill: sirenPos.isDrill,
+          isSimulated: Boolean(sirenPos.isSimulated),
+          simMode: sirenPos.simMode,
+          pushCount: sirenPos.pushCount,
+        }
+      : null;
+
+    const summary =
+      !opts?.forceSummary && walletRow?.summary_json
+        ? JSON.parse(walletRow.summary_json)
+        : await this.rebuildWalletSummary(wallet);
+
+    return {
+      wallet,
+      portfolioMode,
+      shadowWallet,
+      seekerVerified: auth.seekerVerified,
+      watchCap: auth.watchCap,
+      summary,
+      activeSiren,
+      positions,
+      safeHarbors,
+      attribution: ATTRIBUTION,
+      disclaimer: RISK_DISCLAIMER,
+    };
+  }
+
   override async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
     const path = url.pathname.replace(/\/+$/, "") || "/";
@@ -1448,29 +1649,52 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
 
         let resolvedMint = rawAddr;
         let resolvedFromPool: string | null = null;
-        let info = typeHint === "pool" ? null : await fetchTokenInfo(apiKey, this.ctx.storage.sql, this.creditCap, rawAddr);
+        let info: Awaited<ReturnType<typeof fetchTokenInfo>> = null;
+        let multiMap: Awaited<ReturnType<typeof fetchTokensMulti>>;
+        let auditMap: Awaited<ReturnType<typeof inspectMintsBatch>>;
 
-        if (!info) {
+        if (typeHint === "pool") {
           const baseMint = await resolvePoolToBaseMint(apiKey, this.ctx.storage.sql, this.creditCap, rawAddr);
           if (baseMint && isAddress(baseMint)) {
             resolvedFromPool = rawAddr;
             resolvedMint = baseMint;
-            info = await fetchTokenInfo(apiKey, this.ctx.storage.sql, this.creditCap, resolvedMint);
+          }
+          [info, multiMap, auditMap] = await Promise.all([
+            fetchTokenInfo(apiKey, this.ctx.storage.sql, this.creditCap, resolvedMint).catch(() => null),
+            fetchTokensMulti(apiKey, this.ctx.storage.sql, this.creditCap, [resolvedMint]),
+            inspectMintsBatch(this.rpcUrl, [resolvedMint]),
+          ]);
+        } else {
+          // Parallelize token info + market multi + Token-2022 RPC in one round-trip
+          [info, multiMap, auditMap] = await Promise.all([
+            fetchTokenInfo(apiKey, this.ctx.storage.sql, this.creditCap, rawAddr).catch(() => null),
+            fetchTokensMulti(apiKey, this.ctx.storage.sql, this.creditCap, [rawAddr]),
+            inspectMintsBatch(this.rpcUrl, [rawAddr]),
+          ]);
+
+          if (!info && !multiMap.get(rawAddr)) {
+            const baseMint = await resolvePoolToBaseMint(apiKey, this.ctx.storage.sql, this.creditCap, rawAddr);
+            if (baseMint && isAddress(baseMint)) {
+              resolvedFromPool = rawAddr;
+              resolvedMint = baseMint;
+              [info, multiMap, auditMap] = await Promise.all([
+                fetchTokenInfo(apiKey, this.ctx.storage.sql, this.creditCap, resolvedMint).catch(() => null),
+                fetchTokensMulti(apiKey, this.ctx.storage.sql, this.creditCap, [resolvedMint]),
+                inspectMintsBatch(this.rpcUrl, [resolvedMint]),
+              ]);
+            }
           }
         }
-
-        const [multiMap, auditMap, topHolders] = await Promise.all([
-          fetchTokensMulti(apiKey, this.ctx.storage.sql, this.creditCap, [resolvedMint]),
-          inspectMintsBatch(this.rpcUrl, [resolvedMint]),
-          fetchTopHolders(apiKey, this.ctx.storage.sql, this.creditCap, resolvedMint).catch(() => []),
-        ]);
 
         const multi = multiMap.get(resolvedMint);
         const audit = auditMap.get(resolvedMint) ?? null;
 
         let maxSingleSellUsd = 0;
         if (multi && multi.m5Sells >= 10 && multi.m5Sells >= 3 * Math.max(multi.m5Buys, 1)) {
-          const trades = await fetchTokenTrades(apiKey, this.ctx.storage.sql, this.creditCap, resolvedMint).catch(() => []);
+          const [trades, topHolders] = await Promise.all([
+            fetchTokenTrades(apiKey, this.ctx.storage.sql, this.creditCap, resolvedMint).catch(() => []),
+            fetchTopHolders(apiKey, this.ctx.storage.sql, this.creditCap, resolvedMint).catch(() => []),
+          ]);
           const topSet = new Set(topHolders.map((h) => h.address));
           for (const t of trades) {
             if (t.kind === "sell" && (topSet.has(t.txFromAddress) || t.volumeInUsd > maxSingleSellUsd)) {
@@ -1726,6 +1950,7 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
         await this.scheduleNextAlarm();
 
         const summary = await this.rebuildWalletSummary(auth.wallet);
+        const positionsData = await this.buildPositionsPayload(auth, auth.wallet);
         return jsonRes({
           ok: true,
           wallet: auth.wallet,
@@ -1734,6 +1959,7 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
           totalValueUsd: balances.totalValueUsd,
           pnl,
           summary,
+          positionsData,
           attribution: ATTRIBUTION,
           disclaimer: RISK_DISCLAIMER,
         });
@@ -1772,152 +1998,10 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
           return jsonRes({ error: "Forbidden — token wallet mismatch" }, 403);
         }
 
-        const nowMs = Date.now();
-        this.ctx.storage.sql.exec(
-          "UPDATE watched_wallets SET active_foreground_until = ? WHERE wallet = ?",
-          nowMs + FOREGROUND_IDLE_MS,
-          wallet,
-        );
-        await this.rearmAlarmsIfSleeping(nowMs);
-
-        const { portfolioMode, shadowWallet } = this.getWalletMode(wallet);
-        const isSimMode = portfolioMode !== "live";
-        const activeKey = isSimMode ? `sim:${wallet}` : wallet;
-
-        const registry = await this.initRegistry();
-        const holdings = this.ctx.storage.sql
-          .exec<{
-            mint: string;
-            symbol: string;
-            name: string;
-            decimals: number;
-            balance_raw: string;
-            balance_ui: number;
-            value_usd: number;
-            price_change_24h: number;
-            is_exempt: number;
-          }>("SELECT * FROM wallet_holdings WHERE wallet = ? ORDER BY value_usd DESC", activeKey)
-          .toArray();
-
-        const nonExemptHoldings = holdings.filter((h) => h.is_exempt === 0);
-        const safeHarbors = holdings.filter((h) => h.is_exempt === 1);
-
-        const wsMints: string[] = [];
-        const wsPools: string[] = [];
-        const positions = [];
-
-        for (const h of nonExemptHoldings) {
-          const snap = await Effect.runPromise(registry.get(activeKey, h.mint));
-          const tel = this.ctx.storage.sql
-            .exec<{
-              pool_address: string | null;
-              reserve_usd: number;
-              reasons_json: string;
-              mint_audit_json: string | null;
-            }>("SELECT pool_address, reserve_usd, reasons_json, mint_audit_json FROM token_telemetry WHERE mint = ?", h.mint)
-            .toArray()[0];
-
-          if (snap.shield.status !== "Ejected") {
-            wsMints.push(h.mint);
-            if (tel?.pool_address) wsPools.push(tel.pool_address);
-          }
-
-          positions.push({
-            wallet: activeKey,
-            mint: h.mint,
-            symbol: h.symbol,
-            name: h.name,
-            decimals: h.decimals,
-            balanceRaw: h.balance_raw,
-            balanceUi: h.balance_ui,
-            valueUsd: h.value_usd,
-            priceChange24h: h.price_change_24h,
-            epoch: snap.epoch,
-            status: snap.shield.status,
-            alarm: snap.shield.alarm,
-            alarmAckAt: snap.shield.alarmAckAt,
-            pushCount: snap.shield.pushCount,
-            lastTrigger: snap.shield.lastTrigger,
-            alertCount: snap.shield.alertCount,
-            ejectTarget: snap.shield.ejectTarget,
-            quoteExpiresAt: snap.shield.quoteExpiresAt,
-            sessionUncertain: snap.sessionUncertain,
-            reserveUsd: tel?.reserve_usd ?? 0,
-            reasons: tel ? (JSON.parse(tel.reasons_json) as string[]) : [],
-            token2022Flags: tel?.mint_audit_json
-              ? (JSON.parse(tel.mint_audit_json) as MintSecurityAudit).flags
-              : [],
-            isDrill: false,
-            isSimulated: isSimMode,
-            simMode: isSimMode ? portfolioMode : undefined,
-          });
-        }
-
-        const drillList = isSimMode ? [] : await Effect.runPromise(registry.listForWallet(`drill:${wallet}`));
-        for (const d of drillList) {
-          positions.unshift({
-            wallet: d.wallet,
-            mint: d.mint,
-            symbol: "BONK",
-            name: "[DRILL] Fire Drill Position",
-            decimals: DRILL_SIM_DECIMALS,
-            balanceRaw: DRILL_SIM_AMOUNT_RAW,
-            balanceUi: DRILL_SIM_UI,
-            valueUsd: 2,
-            priceChange24h: -42.5,
-            epoch: d.epoch,
-            status: d.shield.status,
-            alarm: d.shield.alarm,
-            alarmAckAt: d.shield.alarmAckAt,
-            pushCount: d.shield.pushCount,
-            lastTrigger: d.shield.lastTrigger,
-            alertCount: d.shield.alertCount,
-            ejectTarget: d.shield.ejectTarget,
-            quoteExpiresAt: d.shield.quoteExpiresAt,
-            sessionUncertain: d.sessionUncertain,
-            reserveUsd: 185000,
-            reasons: ["[DRILL] Simulated 48% primary LP drain — tap Slide-to-Eject"],
-            token2022Flags: ["SimulatedLpDrain"],
-            isDrill: true,
-            isSimulated: true,
-            simMode: undefined,
-          });
-        }
-
-        if (wsMints.length > 0) {
-          await this.ensureOnDemandCoinGeckoWs(wsMints, wsPools, FOREGROUND_IDLE_MS);
-        } else if (this.cgWs !== null && this.getMonitorableMints(nowMs).length === 0) {
-          this.closeCoinGeckoWs("no-mints");
-        }
-
-        positions.sort((a, b) => (STATUS_RANK[b.status] ?? 0) - (STATUS_RANK[a.status] ?? 0));
-        const sirenPos = positions.find((p) => p.alarm === "Siren") ?? null;
-        const activeSiren = sirenPos
-          ? {
-              mint: sirenPos.mint,
-              symbol: sirenPos.symbol,
-              reason: sirenPos.reasons[0] ?? `Critical ${sirenPos.lastTrigger} alert`,
-              isDrill: sirenPos.isDrill,
-              isSimulated: Boolean(sirenPos.isSimulated),
-              simMode: sirenPos.simMode,
-              pushCount: sirenPos.pushCount,
-            }
-          : null;
-        const summary = await this.rebuildWalletSummary(wallet);
-
-        return jsonRes({
-          wallet,
-          portfolioMode,
-          shadowWallet,
-          seekerVerified: auth.seekerVerified,
-          watchCap: auth.watchCap,
-          summary,
-          activeSiren,
-          positions,
-          safeHarbors,
-          attribution: ATTRIBUTION,
-          disclaimer: RISK_DISCLAIMER,
+        const payload = await this.buildPositionsPayload(auth, wallet, {
+          touchForeground: true,
         });
+        return jsonRes(payload);
       }
 
       if (method === "POST" && path === "/v1/portfolio/mode") {
@@ -1982,12 +2066,14 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
             this.closeCoinGeckoWs("no-mints");
           }
           const summary = await this.rebuildWalletSummary(auth.wallet);
+          const positionsData = await this.buildPositionsPayload(auth, auth.wallet);
           return jsonRes({
             ok: true,
             mode: "live",
             shadowWallet: null,
             watchedCount: nonExempt.length,
             summary,
+            positionsData,
             attribution: ATTRIBUTION,
             disclaimer: RISK_DISCLAIMER,
           });
@@ -2105,12 +2191,14 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
           );
           await this.rearmAlarmsIfSleeping(nowMs);
           const summary = await this.rebuildWalletSummary(auth.wallet);
+          const positionsData = await this.buildPositionsPayload(auth, auth.wallet);
           return jsonRes({
             ok: true,
             mode: "synthetic",
             shadowWallet: null,
             watchedCount: nonExemptMints.length,
             summary,
+            positionsData,
             attribution: ATTRIBUTION,
             disclaimer: RISK_DISCLAIMER,
           });
@@ -2253,12 +2341,14 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
         );
         await this.rearmAlarmsIfSleeping(nowMs);
         const summary = await this.rebuildWalletSummary(auth.wallet);
+        const positionsData = await this.buildPositionsPayload(auth, auth.wallet);
         return jsonRes({
           ok: true,
           mode: "shadow",
           shadowWallet,
           watchedCount: watchMints.length,
           summary,
+          positionsData,
           attribution: ATTRIBUTION,
           disclaimer: RISK_DISCLAIMER,
         });
@@ -2553,7 +2643,7 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
           unitsConsumed: 0,
         };
 
-        try {
+        if (!isAnySim) {
           const swap = await buildJupiterSwapTx(
             this.env.JUPITER_API_BASE_URL,
             this.env.JUPITER_API_KEY,
@@ -2564,12 +2654,6 @@ export class Exit0CoordinatorDO extends DurableObject<WorkerEnv> {
           swapTransactionBase64 = swap.swapTransaction;
           lastValidBlockHeight = swap.lastValidBlockHeight;
           simulation = await simulateUnsignedSwap(this.rpcUrl, swap.swapTransaction);
-        } catch (err) {
-          if (!isAnySim) {
-            throw err;
-          }
-          // Simulated drill/portfolio wallets may not hold the token ATA on-chain;
-          // the live Jupiter v1 quote above already verified liquidity and route output.
         }
 
         if (!isAnySim && !simulation.ok) {

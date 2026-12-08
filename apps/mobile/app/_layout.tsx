@@ -1,11 +1,12 @@
 import * as Notifications from 'expo-notifications'
-import { ShareIntentProvider, useShareIntentContext } from 'expo-share-intent'
 import { Stack, useRouter } from 'expo-router'
+import { ShareIntentProvider, useShareIntentContext } from 'expo-share-intent'
 import { StatusBar } from 'expo-status-bar'
 import React, { useCallback, useEffect, useRef } from 'react'
 import { GestureHandlerRootView } from 'react-native-gesture-handler'
 import 'react-native-reanimated'
 import { AppProviders } from '@/components/app-providers'
+import { Theme } from '@/constants/theme'
 import { acknowledgeAlarm, loadSavedSession } from '@/lib/api'
 import { ACTION_SILENCE_ALARM, configureCriticalNotifications } from '@/lib/notifications'
 import { parseShareTarget } from '@/lib/share-parser'
@@ -95,20 +96,21 @@ function IntentAndNotificationBridge() {
 
 export default function RootLayout() {
   return (
-    <GestureHandlerRootView style={{ flex: 1, backgroundColor: '#090D16' }}>
+    <GestureHandlerRootView style={{ flex: 1, backgroundColor: Theme.bg.canvas }}>
       <ShareIntentProvider>
         <AppProviders>
           <IntentAndNotificationBridge />
           <Stack
             screenOptions={{
-              headerStyle: { backgroundColor: '#090D16' },
-              headerTintColor: '#F8FAFC',
-              contentStyle: { backgroundColor: '#090D16' },
+              headerStyle: { backgroundColor: Theme.bg.canvas },
+              headerTintColor: Theme.text.primary,
+              headerShadowVisible: false,
+              contentStyle: { backgroundColor: Theme.bg.canvas },
             }}
           >
-            <Stack.Screen name="index" options={{ headerShown: false }} />
-            <Stack.Screen name="eject/[mint]" options={{ title: 'Emergency Eject' }} />
-            <Stack.Screen name="scan/[mint]" options={{ title: 'Token Scan' }} />
+            <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
+            <Stack.Screen name="eject/[mint]" options={{ title: 'Emergency Eject', animation: 'slide_from_bottom' }} />
+            <Stack.Screen name="scan/[mint]" options={{ title: 'Token Audit' }} />
           </Stack>
           <StatusBar style="light" />
         </AppProviders>

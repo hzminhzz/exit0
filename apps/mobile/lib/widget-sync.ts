@@ -6,6 +6,8 @@ import type { WalletShieldSummary } from './api'
 import { Exit0ShieldWidget, type Exit0WidgetData } from '@/widgets/Exit0ShieldWidget'
 import { EXIT0_WIDGET_STORAGE_KEY } from '@/widgets/widget-task-handler'
 
+let lastSyncedKey = ''
+
 export async function syncAndroidWidget(summary: WalletShieldSummary): Promise<void> {
   const widgetData: Exit0WidgetData = {
     status: summary.status,
@@ -16,14 +18,18 @@ export async function syncAndroidWidget(summary: WalletShieldSummary): Promise<v
     updatedLabel: summary.updatedLabel || 'Data by CoinGecko API',
   }
 
+  const nextKey = JSON.stringify(widgetData)
+  if (nextKey === lastSyncedKey) return
+
   try {
-    await AsyncStorage.setItem(EXIT0_WIDGET_STORAGE_KEY, JSON.stringify(widgetData))
+    await AsyncStorage.setItem(EXIT0_WIDGET_STORAGE_KEY, nextKey)
     if (Platform.OS === 'android') {
       await requestWidgetUpdate({
         widgetName: 'Exit0Shield',
         renderWidget: () => React.createElement(Exit0ShieldWidget, widgetData),
       })
     }
+    lastSyncedKey = nextKey
   } catch {
     // Widget may not be pinned on home screen yet
   }

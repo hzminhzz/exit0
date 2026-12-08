@@ -1,22 +1,27 @@
 import { SeekerConnectError } from '@solana-mobile/seeker-connect-react-native'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query'
 import * as Haptics from 'expo-haptics'
 import { useLocalSearchParams, useRouter } from 'expo-router'
 import { toUint8Array } from 'js-base64'
-import React, { useEffect, useRef, useState } from 'react'
-import { ActivityIndicator, Linking, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native'
-import { Gesture, GestureDetector } from 'react-native-gesture-handler'
-import Animated, { runOnJS, useAnimatedStyle, useSharedValue, withSpring } from 'react-native-reanimated'
+import React, { useCallback, useEffect, useRef, useState } from 'react'
+import {
+  AccessibilityInfo,
+  ActivityIndicator,
+  Linking,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  View,
+} from 'react-native'
 import { SafeAreaView } from 'react-native-safe-area-context'
 import { useSeekerWallet } from '@/components/seeker-wallet-provider'
-import {
-  fetchEjectQuote,
-  loadSavedSession,
-  prepareEject,
-  submitEjectOutcome,
-  type Exit0Session,
-  type SafeHarborTarget,
-} from '@/lib/api'
+import { useExit0Session } from '@/components/session-provider'
+import { QuoteSkeleton } from '@/components/skeleton-card'
+import { QuoteFreshnessBar, SlideToEject } from '@/components/slide-to-eject'
+import { TokenAvatar } from '@/components/token-avatar'
+import { MONO_FONT, TABULAR_NUMS, Theme } from '@/constants/theme'
+import { fetchEjectQuote, prepareEject, submitEjectOutcome, type SafeHarborTarget } from '@/lib/api'
 import { ellipsify } from '@/utils/ellipsify'
 import { formatError } from '@/utils/format-error'
 
@@ -33,8 +38,6 @@ const SLIPPAGE_PRESETS: readonly { readonly bps: number; readonly label: string 
   { bps: 1500, label: '15%' },
 ]
 
-const TRACK_MAX_X = 220
-
 const DEFAULT_OUTPUT_DECIMALS: Record<SafeHarborTarget, number> = {
   Usdc: 6,
   Usdy: 6,
@@ -47,12 +50,12 @@ function formatTokenAmount(raw: string, decimals: number): string {
   if (!Number.isFinite(num)) return raw
   const ui = num / Math.pow(10, decimals)
   if (ui >= 1000) {
-    return ui.toLocaleString(undefined, { maximumFractionDigits: 2 })
+    return ui.toLocaleString('en-US', { maximumFractionDigits: 2 })
   }
   if (ui >= 1) {
-    return ui.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 4 })
+    return ui.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 4 })
   }
-  return ui.toLocaleString(undefined, { maximumFractionDigits: 6 })
+  return ui.toLocaleString('en-US', { maximumFractionDigits: 6 })
 }
 
 function formatQuoteError(err: unknown, targetLabel: string): string {
@@ -79,6 +82,7 @@ export default function EjectScreen() {
   const queryClient = useQueryClient()
   const scrollViewRef = useRef<React.ComponentRef<typeof ScrollView>>(null)
   const { signAndSendRawTransaction } = useSeekerWallet()
+  const { session } = useExit0Session()
   const params = useLocalSearchParams<{
     mint: string
     drill?: string
@@ -93,55 +97,62 @@ export default function EjectScreen() {
   const isSimulated = params.sim === '1'
   const isAnySim = isDrill || isSimulated
   const simLabel = isDrill
-    ? '[DRILL — SIMULATED]'
+    ? 'DRILL • SIMULATED'
     : params.mode === 'shadow'
-      ? '[SHADOW — SIMULATED]'
-      : '[SYNTHETIC — SIMULATED]'
+      ? 'SHADOW • SIMULATED'
+      : 'SYNTHETIC • SIMULATED'
   const initialStatus = params.status || 'Red'
-  const [session, setSession] = useState<Exit0Session | null>(null)
   const [target, setTarget] = useState<SafeHarborTarget>('Usdc')
   const [slippageBps, setSlippageBps] = useState<number>(initialStatus === 'Amber' ? 500 : 1500)
-  const [refreshCountdown, setRefreshCountdown] = useState<number>(25)
   const [phase, setPhase] = useState<'ready' | 'preparing' | 'signing' | 'reconciling' | 'ejected' | 'error'>('ready')
   const [statusMessage, setStatusMessage] = useState<string | null>(null)
   const [txSignature, setTxSignature] = useState<string | null>(null)
-
-  const slideX = useSharedValue(0)
+  const [sliderResetKey, setSliderResetKey] = useState(0)
+  const [screenReaderEnabled, setScreenReaderEnabled] = useState(false)
 
   useEffect(() => {
-    void loadSavedSession().then(setSession)
+    void AccessibilityInfo.isScreenReaderEnabled().then(setScreenReaderEnabled)
+    const sub = AccessibilityInfo.addEventListener('screenReaderChanged', setScreenReaderEnabled)
+    return () => sub.remove()
   }, [])
 
   const quoteQuery = useQuery({
     queryKey: ['eject-quote', session?.wallet, mint, target, slippageBps, isDrill, isSimulated],
     enabled: Boolean(session?.token && mint && phase === 'ready'),
     refetchInterval: 25000,
-    queryFn: async () => {
-      setRefreshCountdown(25)
-      return fetchEjectQuote(session!.token, {
+    placeholderData: keepPreviousData,
+    queryFn: () =>
+      fetchEjectQuote(session!.token, {
         mint,
         target,
         slippageBps,
         isDrill,
         isSimulated,
         drillMode: isDrill ? 'simulate' : 'mainnet',
-      })
-    },
+      }),
   })
 
+  const quote = quoteQuery.data
+  const targetLabel = SAFE_HARBORS.find((h) => h.id === target)?.label ?? target.toUpperCase()
+  const displaySymbol = params.symbol || quote?.inputSymbol || (isDrill ? 'BONK' : ellipsify(mint, 6))
+  const canEject = phase === 'ready' && Boolean(quote) && !quoteQuery.isLoading && !quoteQuery.error
+  const highImpact = (quote?.priceImpactPct ?? 0) > 3
+
   useEffect(() => {
-    if (phase !== 'ready') return
-    const timer = setInterval(() => {
-      setRefreshCountdown((prev) => (prev <= 1 ? 25 : prev - 1))
-    }, 1000)
-    return () => clearInterval(timer)
+    if (phase === 'ejected') {
+      const timer = setTimeout(() => {
+        scrollViewRef.current?.scrollToEnd({ animated: true })
+      }, 100)
+      return () => clearTimeout(timer)
+    }
   }, [phase])
 
-  async function executeEject() {
+  const executeEject = useCallback(async () => {
     if (!session || phase !== 'ready') return
     setPhase('preparing')
-    setStatusMessage('Building Jupiter v1 swap & running Helius pre-flight simulation...')
-    void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning)
+    setStatusMessage(
+      isAnySim ? 'Locking live Jupiter v1 route (simulated)...' : 'Building Jupiter v1 swap & pre-flight simulation...',
+    )
 
     try {
       const prepared = await prepareEject(session.token, {
@@ -154,8 +165,8 @@ export default function EjectScreen() {
       })
 
       if (prepared.isDrillSim) {
-        const badge = prepared.simBadge || simLabel
-        setStatusMessage(`Route verified (${prepared.simulation.unitsConsumed} CU). Settling ${badge}...`)
+        const badge = prepared.simBadge || `[${simLabel}]`
+        setStatusMessage(`Route verified. Settling ${badge}...`)
         const settled = await submitEjectOutcome(session.token, {
           mint,
           outcome: 'drill-simulated',
@@ -206,7 +217,7 @@ export default function EjectScreen() {
               outcome: walletErr.code,
               isDrill,
             })
-            slideX.value = withSpring(0)
+            setSliderResetKey((k) => k + 1)
             setPhase('ready')
             setStatusMessage(null)
             return
@@ -228,67 +239,58 @@ export default function EjectScreen() {
         const msg = formatError(walletErr)
         if (msg.toLowerCase().includes('cancel')) {
           await submitEjectOutcome(session.token, { mint, outcome: 'cancelled', isDrill })
-          slideX.value = withSpring(0)
+          setSliderResetKey((k) => k + 1)
           setPhase('ready')
           setStatusMessage(null)
           return
         }
 
         await submitEjectOutcome(session.token, { mint, outcome: 'request-declined', isDrill })
-        slideX.value = withSpring(0)
+        setSliderResetKey((k) => k + 1)
         setPhase('error')
         setStatusMessage(msg)
       }
     } catch (err) {
-      slideX.value = withSpring(0)
+      setSliderResetKey((k) => k + 1)
       setPhase('error')
       setStatusMessage(formatError(err))
     }
-  }
+  }, [
+    isAnySim,
+    isDrill,
+    isSimulated,
+    mint,
+    phase,
+    queryClient,
+    session,
+    signAndSendRawTransaction,
+    simLabel,
+    slippageBps,
+    target,
+  ])
 
-  const quote = quoteQuery.data
-  const targetLabel = SAFE_HARBORS.find((h) => h.id === target)?.label ?? target.toUpperCase()
-  const displaySymbol = params.symbol || quote?.inputSymbol || (isDrill ? 'BONK' : ellipsify(mint, 6))
-  const canEject = phase === 'ready' && Boolean(quote) && !quoteQuery.isLoading && !quoteQuery.error
-  const highImpact = (quote?.priceImpactPct ?? 0) > 3
-
-  useEffect(() => {
-    if (phase === 'ejected') {
-      const timer = setTimeout(() => {
-        scrollViewRef.current?.scrollToEnd({ animated: true })
-      }, 100)
-      return () => clearTimeout(timer)
-    }
-  }, [phase])
-
-  const panGesture = Gesture.Pan()
-    .enabled(canEject)
-    .onUpdate((e) => {
-      slideX.value = Math.max(0, Math.min(TRACK_MAX_X, e.translationX))
-    })
-    .onEnd(() => {
-      if (slideX.value >= TRACK_MAX_X * 0.8) {
-        slideX.value = withSpring(TRACK_MAX_X)
-        runOnJS(executeEject)()
-      } else {
-        slideX.value = withSpring(0)
-      }
-    })
-
-  const thumbStyle = useAnimatedStyle(() => ({
-    transform: [{ translateX: slideX.value }],
-  }))
+  const sliderLabel =
+    phase !== 'ready'
+      ? (statusMessage ?? 'EXECUTING...')
+      : quoteQuery.error
+        ? `NO ROUTE FOR ${targetLabel}`
+        : quoteQuery.isLoading || !quote
+          ? 'FETCHING LIVE QUOTE...'
+          : `SLIDE TO EJECT → ${targetLabel}`
 
   return (
     <SafeAreaView style={styles.screen} edges={['bottom']}>
       <ScrollView ref={scrollViewRef} contentContainerStyle={styles.scroll}>
-        <View style={styles.alertBanner}>
-          <Text style={styles.alertTitle}>
-            {isAnySim
-              ? `${simLabel} ${initialStatus.toUpperCase()} ALERT`
-              : `${initialStatus.toUpperCase()} THREAT ACTIVE`}
-          </Text>
-          <Text style={styles.alertSub}>{displaySymbol} • 100% Full-Position Emergency Eject</Text>
+        <View style={styles.alertCard}>
+          <View style={styles.alertTopRow}>
+            <TokenAvatar mint={mint} symbol={displaySymbol} size={42} ringColor={Theme.status.redBorder} />
+            <View style={{ flex: 1, gap: 2 }}>
+              <Text style={styles.alertBadge}>
+                {isAnySim ? `${simLabel} • ${initialStatus.toUpperCase()}` : `${initialStatus.toUpperCase()} THREAT`}
+              </Text>
+              <Text style={styles.alertTitle}>{displaySymbol} — 100% Eject</Text>
+            </View>
+          </View>
           <Text style={styles.monoSmall} numberOfLines={1} ellipsizeMode="middle">
             {mint}
           </Text>
@@ -301,7 +303,10 @@ export default function EjectScreen() {
               <Pressable
                 key={h.id}
                 style={[styles.choicePill, target === h.id && styles.choicePillActive]}
-                onPress={() => setTarget(h.id)}
+                onPress={() => {
+                  void Haptics.selectionAsync()
+                  setTarget(h.id)
+                }}
                 disabled={phase !== 'ready'}
               >
                 <Text style={[styles.choiceText, target === h.id && styles.choiceTextActive]}>{h.label}</Text>
@@ -309,16 +314,19 @@ export default function EjectScreen() {
             ))}
           </View>
 
-          <Text style={[styles.label, { marginTop: 10 }]}>Emergency Slippage</Text>
+          <Text style={[styles.label, { marginTop: 8 }]}>Emergency Slippage</Text>
           <View style={styles.pillRow}>
             {SLIPPAGE_PRESETS.map((s) => (
               <Pressable
                 key={s.bps}
                 style={[styles.choicePill, slippageBps === s.bps && styles.choicePillWarn]}
-                onPress={() => setSlippageBps(s.bps)}
+                onPress={() => {
+                  void Haptics.selectionAsync()
+                  setSlippageBps(s.bps)
+                }}
                 disabled={phase !== 'ready'}
               >
-                <Text style={[styles.choiceText, slippageBps === s.bps && styles.choiceTextActive]}>{s.label}</Text>
+                <Text style={[styles.choiceText, slippageBps === s.bps && styles.choiceTextWarn]}>{s.label}</Text>
               </Pressable>
             ))}
           </View>
@@ -327,14 +335,14 @@ export default function EjectScreen() {
         <View style={styles.card}>
           <View style={styles.rowBetween}>
             <Text style={styles.label}>Live Jupiter v1 Quote</Text>
-            <Text style={styles.countdown}>Refresh in {refreshCountdown}s</Text>
+            <QuoteFreshnessBar dataUpdatedAt={quoteQuery.dataUpdatedAt} isFetching={quoteQuery.isFetching} />
           </View>
-          {quoteQuery.isLoading ? (
-            <ActivityIndicator color="#F87171" style={{ marginVertical: 12 }} />
+          {quoteQuery.isLoading && !quote ? (
+            <QuoteSkeleton />
           ) : quoteQuery.error ? (
             <Text style={styles.errorText}>{formatQuoteError(quoteQuery.error, targetLabel)}</Text>
           ) : quote ? (
-            <>
+            <View style={{ gap: 10 }}>
               <View style={styles.rowBetween}>
                 <Text style={styles.kvKey}>Selling (100%)</Text>
                 <Text style={styles.kvVal}>
@@ -343,7 +351,7 @@ export default function EjectScreen() {
               </View>
               <View style={styles.rowBetween}>
                 <Text style={styles.kvKey}>Est. Received ({targetLabel})</Text>
-                <Text style={styles.kvVal}>
+                <Text style={[styles.kvVal, { color: Theme.accent.lime }]}>
                   {formatTokenAmount(quote.outAmount, quote.outputDecimals ?? DEFAULT_OUTPUT_DECIMALS[target])}{' '}
                   {quote.outputSymbol || targetLabel}
                 </Text>
@@ -357,16 +365,16 @@ export default function EjectScreen() {
               </View>
               <View style={styles.rowBetween}>
                 <Text style={styles.kvKey}>Price Impact</Text>
-                <Text style={[styles.kvVal, highImpact && { color: '#F87171' }]}>
+                <Text style={[styles.kvVal, highImpact && { color: Theme.status.red }]}>
                   {quote.priceImpactPct.toFixed(2)}%
                 </Text>
               </View>
               {highImpact ? (
                 <Text style={styles.impactWarn}>
-                  High price impact warning (&gt;3%): pool liquidity is thin or draining rapidly.
+                  High price impact (&gt;3%): pool liquidity is thin or actively draining.
                 </Text>
               ) : null}
-            </>
+            </View>
           ) : null}
         </View>
 
@@ -382,35 +390,47 @@ export default function EjectScreen() {
                 <Text style={styles.secondaryBtnText}>View on Solscan</Text>
               </Pressable>
             ) : null}
-            <Pressable style={styles.primaryBtn} onPress={() => router.replace('/')}>
-              <Text style={styles.primaryBtnText}>Return to Wallet Shield</Text>
+            <Pressable style={styles.limeBtn} onPress={() => router.replace('/')}>
+              <Text style={styles.limeBtnText}>Return to Wallet Shield</Text>
             </Pressable>
           </View>
         ) : phase === 'reconciling' ? (
           <View style={styles.reconcileCard}>
-            <ActivityIndicator color="#FBBF24" />
+            <ActivityIndicator color={Theme.status.amber} />
             <Text style={styles.reconcileTitle}>Reconciling On-Chain</Text>
             <Text style={styles.reconcileBody}>{statusMessage}</Text>
           </View>
-        ) : (
-          <View style={styles.ejectContainer}>
-            <View testID="slide-to-eject-track" style={[styles.slideTrack, !canEject && styles.disabledControl]}>
-              <Text style={styles.slideHint}>
-                {phase !== 'ready'
-                  ? (statusMessage ?? 'EXECUTING...')
-                  : quoteQuery.error
-                    ? `NO ROUTE FOR ${targetLabel}`
-                    : quoteQuery.isLoading || !quote
-                      ? 'FETCHING LIVE QUOTE...'
-                      : `SLIDE TO EJECT → ${targetLabel}`}
-              </Text>
-              <GestureDetector gesture={panGesture}>
-                <Animated.View style={[styles.slideThumb, thumbStyle]}>
-                  <Text style={styles.slideThumbText}>E0 →</Text>
-                </Animated.View>
-              </GestureDetector>
-            </View>
+        ) : phase === 'error' && statusMessage ? (
+          <View style={styles.errorBox}>
+            <Text style={styles.errorText}>{statusMessage}</Text>
+            <Pressable
+              style={styles.retryBtn}
+              onPress={() => {
+                setPhase('ready')
+                setStatusMessage(null)
+                setSliderResetKey((k) => k + 1)
+              }}
+            >
+              <Text style={styles.retryBtnText}>Reset &amp; Retry</Text>
+            </Pressable>
+          </View>
+        ) : null}
 
+        <View style={styles.footer}>
+          <Text style={styles.attribution}>Data by CoinGecko API</Text>
+          <Text style={styles.disclaimer}>Exit0 computed risk signal — not a CoinGecko field</Text>
+        </View>
+      </ScrollView>
+
+      {phase !== 'ejected' && phase !== 'reconciling' ? (
+        <View style={styles.stickyDock}>
+          <SlideToEject
+            enabled={canEject}
+            label={sliderLabel}
+            resetKey={sliderResetKey}
+            onCommit={() => void executeEject()}
+          />
+          {screenReaderEnabled ? (
             <Pressable
               testID="slide-to-eject-confirm"
               accessibilityLabel="Confirm Emergency Eject"
@@ -426,157 +446,134 @@ export default function EjectScreen() {
                     : `CONFIRM EMERGENCY EJECT (${targetLabel})`}
               </Text>
             </Pressable>
-
-            {phase === 'error' && statusMessage ? (
-              <View style={styles.errorBox}>
-                <Text style={styles.errorText}>{statusMessage}</Text>
-                <Pressable
-                  style={styles.retryBtn}
-                  onPress={() => {
-                    setPhase('ready')
-                    setStatusMessage(null)
-                    slideX.set(0)
-                  }}
-                >
-                  <Text style={styles.retryBtnText}>Reset & Retry</Text>
-                </Pressable>
-              </View>
-            ) : null}
-          </View>
-        )}
-
-        <View style={styles.footer}>
-          <Text style={styles.attribution}>Data by CoinGecko API</Text>
-          <Text style={styles.disclaimer}>Exit0 computed risk signal — not a CoinGecko field</Text>
+          ) : null}
         </View>
-      </ScrollView>
+      ) : null}
     </SafeAreaView>
   )
 }
 
 const styles = StyleSheet.create({
-  screen: { flex: 1, backgroundColor: '#090D16' },
-  scroll: { padding: 16, gap: 14, paddingBottom: 84 },
-  alertBanner: {
-    backgroundColor: '#7F1D1D',
-    borderColor: '#EF4444',
-    borderWidth: 1.5,
-    borderRadius: 16,
-    padding: 16,
-    gap: 4,
-  },
-  alertTitle: { color: '#FEE2E2', fontSize: 16, fontWeight: '900', letterSpacing: 0.5 },
-  alertSub: { color: '#FECACA', fontSize: 13, fontWeight: '600' },
-  monoSmall: { color: '#FCA5A5', fontSize: 11 },
-  card: {
-    backgroundColor: '#111827',
-    borderColor: '#1F2937',
+  screen: { flex: 1, backgroundColor: Theme.bg.canvas },
+  scroll: { padding: 16, gap: 14, paddingBottom: 32 },
+  alertCard: {
+    backgroundColor: Theme.status.redDeep,
+    borderColor: Theme.status.redBorder,
     borderWidth: 1,
-    borderRadius: 16,
+    borderRadius: Theme.radius.xl,
     padding: 16,
     gap: 10,
   },
-  label: { color: '#CBD5E1', fontSize: 13, fontWeight: '700' },
+  alertTopRow: { flexDirection: 'row', alignItems: 'center', gap: 12 },
+  alertBadge: { color: Theme.status.redBright, fontSize: 10, fontWeight: '900', letterSpacing: 0.7 },
+  alertTitle: { color: Theme.text.primary, fontSize: 18, fontWeight: '800' },
+  monoSmall: { fontFamily: MONO_FONT, color: '#FCA5A5', fontSize: 11 },
+  card: {
+    backgroundColor: Theme.bg.surface,
+    borderColor: Theme.border.hairline,
+    borderWidth: 1,
+    borderRadius: Theme.radius.xl,
+    padding: 16,
+    gap: 10,
+  },
+  label: { color: Theme.text.secondary, fontSize: 12, fontWeight: '700', letterSpacing: 0.3 },
   pillRow: { flexDirection: 'row', gap: 8 },
   choicePill: {
     flex: 1,
-    backgroundColor: '#090D16',
-    borderColor: '#334155',
+    height: 44,
+    backgroundColor: Theme.bg.elevated,
+    borderColor: Theme.border.hairline,
     borderWidth: 1,
-    paddingVertical: 10,
-    borderRadius: 10,
+    borderRadius: Theme.radius.md,
     alignItems: 'center',
+    justifyContent: 'center',
   },
-  choicePillActive: { backgroundColor: '#064E3B', borderColor: '#10B981' },
-  choicePillWarn: { backgroundColor: '#78350F', borderColor: '#F59E0B' },
-  choiceText: { color: '#94A3B8', fontWeight: '700', fontSize: 13 },
-  choiceTextActive: { color: '#F8FAFC' },
+  choicePillActive: { backgroundColor: Theme.accent.limeSoft, borderColor: Theme.accent.limeBorder },
+  choicePillWarn: { backgroundColor: Theme.status.amberSoft, borderColor: Theme.status.amberBorder },
+  choiceText: { color: Theme.text.secondary, fontWeight: '800', fontSize: 13 },
+  choiceTextActive: { color: Theme.accent.lime },
+  choiceTextWarn: { color: Theme.status.amber },
   rowBetween: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
-  countdown: { color: '#94A3B8', fontSize: 11 },
-  kvKey: { color: '#94A3B8', fontSize: 13 },
-  kvVal: { color: '#F8FAFC', fontSize: 13, fontWeight: '700' },
-  impactWarn: { color: '#FBBF24', fontSize: 12, marginTop: 4 },
-  ejectContainer: { gap: 12 },
-  slideTrack: {
-    height: 62,
-    borderRadius: 31,
-    backgroundColor: '#450A0A',
-    borderColor: '#EF4444',
-    borderWidth: 1.5,
-    justifyContent: 'center',
-    paddingHorizontal: 5,
-    overflow: 'hidden',
-  },
-  slideHint: {
-    position: 'absolute',
-    alignSelf: 'center',
-    color: '#FECACA',
-    fontWeight: '800',
-    fontSize: 12,
-    letterSpacing: 0.6,
-  },
-  slideThumb: {
-    width: 72,
-    height: 50,
-    borderRadius: 25,
-    backgroundColor: '#EF4444',
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  slideThumbText: { color: '#FFF', fontWeight: '900', fontSize: 14 },
-  accessibleBtn: {
-    backgroundColor: '#DC2626',
-    paddingVertical: 14,
-    borderRadius: 12,
-    alignItems: 'center',
-  },
-  disabledControl: { opacity: 0.42 },
-  accessibleBtnText: { color: '#FFF', fontWeight: '800', fontSize: 13 },
-  successCard: {
-    backgroundColor: '#064E3B',
-    borderColor: '#10B981',
-    borderWidth: 1.5,
-    borderRadius: 16,
-    padding: 18,
+  kvKey: { color: Theme.text.secondary, fontSize: 13 },
+  kvVal: { color: Theme.text.primary, fontSize: 14, fontWeight: '800', ...TABULAR_NUMS },
+  impactWarn: { color: Theme.status.amber, fontSize: 12, marginTop: 2 },
+  stickyDock: {
+    backgroundColor: '#0A0E16',
+    borderTopColor: Theme.border.hairline,
+    borderTopWidth: 1,
+    paddingHorizontal: 16,
+    paddingTop: 12,
+    paddingBottom: 14,
     gap: 10,
   },
-  successTitle: { color: '#6EE7B7', fontSize: 18, fontWeight: '900' },
-  successBody: { color: '#D1FAE5', fontSize: 13 },
+  accessibleBtn: {
+    height: 46,
+    backgroundColor: Theme.bg.elevated,
+    borderColor: Theme.status.redBorder,
+    borderWidth: 1,
+    borderRadius: Theme.radius.md,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  accessibleBtnText: { color: '#FECACA', fontWeight: '800', fontSize: 12 },
+  disabledControl: { opacity: 0.42 },
+  successCard: {
+    backgroundColor: Theme.status.safeSoft,
+    borderColor: Theme.status.safeBorder,
+    borderWidth: 1,
+    borderRadius: Theme.radius.xl,
+    padding: 18,
+    gap: 12,
+  },
+  successTitle: { color: Theme.status.safe, fontSize: 18, fontWeight: '900' },
+  successBody: { color: Theme.text.primary, fontSize: 13, lineHeight: 19 },
   reconcileCard: {
-    backgroundColor: '#78350F',
-    borderColor: '#F59E0B',
-    borderWidth: 1.5,
-    borderRadius: 16,
+    backgroundColor: Theme.status.amberSoft,
+    borderColor: Theme.status.amberBorder,
+    borderWidth: 1,
+    borderRadius: Theme.radius.xl,
     padding: 18,
     gap: 8,
     alignItems: 'center',
   },
-  reconcileTitle: { color: '#FEF3C7', fontSize: 16, fontWeight: '800' },
-  reconcileBody: { color: '#FDE68A', fontSize: 13, textAlign: 'center' },
-  primaryBtn: {
-    backgroundColor: '#10B981',
-    paddingVertical: 12,
-    borderRadius: 10,
+  reconcileTitle: { color: Theme.status.amber, fontSize: 16, fontWeight: '800' },
+  reconcileBody: { color: Theme.text.primary, fontSize: 13, textAlign: 'center' },
+  limeBtn: {
+    height: 48,
+    backgroundColor: Theme.accent.lime,
+    borderRadius: Theme.radius.md,
     alignItems: 'center',
+    justifyContent: 'center',
   },
-  primaryBtnText: { color: '#022C22', fontWeight: '800', fontSize: 13 },
+  limeBtnText: { color: Theme.text.inverse, fontWeight: '900', fontSize: 13 },
   secondaryBtn: {
-    backgroundColor: '#090D16',
-    paddingVertical: 10,
-    borderRadius: 10,
+    height: 44,
+    backgroundColor: Theme.bg.elevated,
+    borderColor: Theme.border.active,
+    borderWidth: 1,
+    borderRadius: Theme.radius.md,
     alignItems: 'center',
+    justifyContent: 'center',
   },
-  secondaryBtnText: { color: '#F8FAFC', fontWeight: '700', fontSize: 13 },
-  errorBox: { backgroundColor: '#7F1D1D', borderRadius: 12, padding: 12, gap: 8 },
-  errorText: { color: '#FECACA', fontSize: 13 },
+  secondaryBtnText: { color: Theme.text.primary, fontWeight: '700', fontSize: 13 },
+  errorBox: {
+    backgroundColor: Theme.status.redDeep,
+    borderColor: Theme.status.redBorder,
+    borderWidth: 1,
+    borderRadius: Theme.radius.md,
+    padding: 14,
+    gap: 10,
+  },
+  errorText: { color: '#FECACA', fontSize: 13, lineHeight: 18 },
   retryBtn: {
-    backgroundColor: '#1F2937',
-    paddingVertical: 8,
-    borderRadius: 8,
+    height: 40,
+    backgroundColor: Theme.bg.elevated,
+    borderRadius: Theme.radius.sm,
     alignItems: 'center',
+    justifyContent: 'center',
   },
-  retryBtnText: { color: '#F8FAFC', fontWeight: '700', fontSize: 12 },
-  footer: { alignItems: 'center', marginTop: 8, gap: 4 },
-  attribution: { color: '#94A3B8', fontSize: 12, fontWeight: '600' },
-  disclaimer: { color: '#64748B', fontSize: 11, textAlign: 'center' },
+  retryBtnText: { color: Theme.text.primary, fontWeight: '700', fontSize: 12 },
+  footer: { alignItems: 'center', marginTop: 4, gap: 3 },
+  attribution: { color: Theme.text.secondary, fontSize: 11, fontWeight: '600' },
+  disclaimer: { color: Theme.text.muted, fontSize: 10, textAlign: 'center' },
 })

@@ -37,7 +37,7 @@ function withCors(response: Response, origin: string): Response {
 }
 
 export default {
-  async fetch(request: Request, env: WorkerEnv): Promise<Response> {
+  async fetch(request: Request, env: WorkerEnv, ctx: ExecutionContext): Promise<Response> {
     const corsOrigin = env.CORS_ORIGIN || "*";
 
     if (request.method === "OPTIONS") {
@@ -74,6 +74,42 @@ export default {
         }),
         corsOrigin,
       );
+    }
+
+    // Cloudflare Edge Cache (45s TTL) for public token scans — avoids cross-region DO hop on warm hits
+    if (request.method === "GET" && /^\/v1\/scan\/[^/]+$/.test(url.pathname)) {
+      const cache = caches.default;
+      const cacheKey = new Request(url.toString(), { method: "GET" });
+      const cached = await cache.match(cacheKey);
+      if (cached) {
+        const hitHeaders = new Headers(cached.headers);
+        hitHeaders.set("x-exit0-cache", "HIT");
+        return withCors(
+          new Response(cached.body, {
+            status: cached.status,
+            statusText: cached.statusText,
+            headers: hitHeaders,
+          }),
+          corsOrigin,
+        );
+      }
+
+      const id = env.COORDINATOR.idFromName("global");
+      const stub = env.COORDINATOR.get(id);
+      const response = await stub.fetch(request);
+      if (response.status === 200) {
+        const cacheHeaders = new Headers(response.headers);
+        cacheHeaders.set("cache-control", "public, max-age=45");
+        cacheHeaders.set("x-exit0-cache", "MISS");
+        const cacheable = new Response(response.body, {
+          status: response.status,
+          statusText: response.statusText,
+          headers: cacheHeaders,
+        });
+        ctx.waitUntil(cache.put(cacheKey, cacheable.clone()));
+        return withCors(cacheable, corsOrigin);
+      }
+      return withCors(response, corsOrigin);
     }
 
     const id = env.COORDINATOR.idFromName("global");

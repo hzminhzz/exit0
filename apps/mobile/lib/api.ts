@@ -38,6 +38,7 @@ export interface PositionShieldItem {
   readonly mint: string
   readonly symbol: string
   readonly name: string
+  readonly imageUrl?: string | null
   readonly decimals: number
   readonly balanceRaw: string
   readonly balanceUi: number
@@ -83,8 +84,10 @@ export interface WalletPositionsResponse {
   readonly safeHarbors: ReadonlyArray<{
     readonly mint: string
     readonly symbol: string
+    readonly name?: string
     readonly balance_ui: number
     readonly value_usd: number
+    readonly image_url?: string | null
   }>
   readonly attribution: string
   readonly disclaimer: string
@@ -209,24 +212,24 @@ function delayMs(ms: number): Promise<void> {
 }
 
 async function waitForAppActive(timeoutMs = 4000): Promise<void> {
-  if (AppState.currentState !== 'active') {
-    await new Promise<void>((resolve) => {
-      let settled = false
-      const done = () => {
-        if (settled) return
-        settled = true
-        clearTimeout(timer)
-        sub.remove()
-        resolve()
-      }
-      const sub = AppState.addEventListener('change', (state) => {
-        if (state === 'active') done()
-      })
-      const timer = setTimeout(done, timeoutMs)
+  // Zero artificial delay when already in foreground!
+  if (AppState.currentState === 'active') return
+  await new Promise<void>((resolve) => {
+    let settled = false
+    const done = () => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      sub.remove()
+      resolve()
+    }
+    const sub = AppState.addEventListener('change', (state) => {
+      if (state === 'active') done()
     })
-  }
-  // Brief settle window so Android 15 netpolicy lifts APP_BACKGROUND firewall rules
-  await delayMs(350)
+    const timer = setTimeout(done, timeoutMs)
+  })
+  // Brief settle window only when returning from background (Android 15 netpolicy flip)
+  await delayMs(250)
 }
 
 function isTransientNetworkError(err: unknown): boolean {
@@ -369,7 +372,11 @@ export async function authenticateWithWallet(params: {
 }
 
 export async function registerWatch(token: string, pushToken?: string, resetToLive?: boolean) {
-  return apiJsonWithForegroundRetry<{ ok: boolean; summary: WalletShieldSummary }>(
+  return apiJsonWithForegroundRetry<{
+    ok: boolean
+    summary: WalletShieldSummary
+    positionsData?: WalletPositionsResponse
+  }>(
     '/v1/watch',
     { method: 'POST', body: JSON.stringify({ pushToken, ...(resetToLive ? { resetToLive: true } : {}) }) },
     token,
@@ -445,6 +452,7 @@ export async function setPortfolioMode(
     shadowWallet: string | null
     watchedCount: number
     summary: WalletShieldSummary
+    positionsData?: WalletPositionsResponse
   }>('/v1/portfolio/mode', { method: 'POST', body: JSON.stringify(body) }, token)
 }
 

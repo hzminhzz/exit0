@@ -1,20 +1,27 @@
 import { useQuery } from '@tanstack/react-query'
 import { useLocalSearchParams, useRouter } from 'expo-router'
-import React from 'react'
-import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native'
+import React, { useEffect } from 'react'
+import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native'
 import { SafeAreaView } from 'react-native-safe-area-context'
+import { useExit0Session } from '@/components/session-provider'
+import { HeroSkeleton, PositionRowSkeleton } from '@/components/skeleton-card'
+import { TokenAvatar } from '@/components/token-avatar'
+import {
+  formatCompactUsd,
+  formatDeltaPct,
+  formatMicroPrice,
+  MONO_FONT,
+  STATUS_PALETTE,
+  TABULAR_NUMS,
+  Theme,
+} from '@/constants/theme'
 import { fetchTokenScan } from '@/lib/api'
 import { ellipsify } from '@/utils/ellipsify'
 import { formatError } from '@/utils/format-error'
 
-const VERDICT_PALETTE: Record<string, { bg: string; text: string; border: string }> = {
-  Green: { bg: '#064E3B', text: '#34D399', border: '#059669' },
-  Amber: { bg: '#78350F', text: '#FBBF24', border: '#D97706' },
-  Red: { bg: '#7F1D1D', text: '#F87171', border: '#DC2626' },
-}
-
 export default function TokenScanScreen() {
   const router = useRouter()
+  const { recordRecentScan } = useExit0Session()
   const params = useLocalSearchParams<{ mint: string; pool?: string; source?: string }>()
   const address = params.mint || ''
   const isPoolHint = params.pool === '1'
@@ -22,24 +29,40 @@ export default function TokenScanScreen() {
   const scanQuery = useQuery({
     queryKey: ['token-scan', address, isPoolHint],
     enabled: Boolean(address),
+    staleTime: 40_000,
     queryFn: () => fetchTokenScan(address, isPoolHint),
   })
 
   const data = scanQuery.data
-  const pal = VERDICT_PALETTE[data?.verdict ?? 'Green'] ?? VERDICT_PALETTE.Green
+  const pal = STATUS_PALETTE[data?.verdict ?? 'Green'] ?? STATUS_PALETTE.Green
   const audit = data?.token2022Audit
+
+  useEffect(() => {
+    if (!data) return
+    recordRecentScan({
+      mint: data.mint,
+      symbol: data.symbol,
+      name: data.name,
+      verdict: data.verdict,
+      imageUrl: data.imageUrl,
+      scannedAt: Date.now(),
+    })
+  }, [data, recordRecentScan])
+
+  const deltaPositive = (data?.coingecko.priceChange24hPct ?? 0) >= 0
 
   return (
     <SafeAreaView style={styles.screen} edges={['bottom']}>
       <ScrollView contentContainerStyle={styles.scroll}>
         {scanQuery.isLoading ? (
-          <View style={styles.loadingBox}>
-            <ActivityIndicator color="#34D399" size="large" />
-            <Text style={styles.loadingText}>Scanning CoinGecko liquidity + Helius Token-2022 extensions...</Text>
+          <View style={{ gap: 12 }}>
+            <HeroSkeleton />
+            <PositionRowSkeleton />
+            <PositionRowSkeleton />
           </View>
         ) : scanQuery.error ? (
           <View style={styles.errorCard}>
-            <Text style={styles.errorTitle}>Token Scan Failed</Text>
+            <Text style={styles.errorTitle}>Token Audit Failed</Text>
             <Text style={styles.errorBody}>{formatError(scanQuery.error)}</Text>
             <Pressable style={styles.backBtn} onPress={() => router.replace('/')}>
               <Text style={styles.backBtnText}>Back to Wallet Shield</Text>
@@ -50,27 +73,49 @@ export default function TokenScanScreen() {
             <View style={[styles.verdictCard, { borderColor: pal.border }]}>
               <View style={styles.rowBetween}>
                 <View style={[styles.badge, { backgroundColor: pal.bg }]}>
+                  <View style={[styles.dot, { backgroundColor: pal.dot }]} />
                   <Text style={[styles.badgeText, { color: pal.text }]}>
-                    VERDICT: {data.verdict.toUpperCase()} ({data.score}/100)
+                    VERDICT {data.verdict.toUpperCase()} • {data.score}/100
                   </Text>
                 </View>
-                {data.exempt ? <Text style={styles.exemptTag}>BLUE-CHIP ALLOWLIST</Text> : null}
+                {data.exempt ? (
+                  <View style={styles.exemptPill}>
+                    <Text style={styles.exemptText}>ALLOWLISTED</Text>
+                  </View>
+                ) : null}
               </View>
 
-              <Text style={styles.tokenTitle}>
-                {data.name.trim().toLowerCase() === data.symbol.trim().toLowerCase()
-                  ? data.name
-                  : `${data.name} (${data.symbol})`}
-              </Text>
-              <Text style={styles.mono} numberOfLines={1} ellipsizeMode="middle">
-                {data.mint}
-              </Text>
+              <View style={styles.tokenHeader}>
+                <TokenAvatar mint={data.mint} symbol={data.symbol} imageUrl={data.imageUrl} size={44} />
+                <View style={{ flex: 1, gap: 2 }}>
+                  <Text style={styles.tokenTitle} numberOfLines={1}>
+                    {data.name.trim().toLowerCase() === data.symbol.trim().toLowerCase()
+                      ? data.name
+                      : `${data.name} (${data.symbol})`}
+                  </Text>
+                  <Text style={styles.mono} numberOfLines={1} ellipsizeMode="middle">
+                    {data.mint}
+                  </Text>
+                </View>
+              </View>
+
               {data.resolvedFromPool ? (
-                <Text style={styles.poolNote}>Resolved from pool: {ellipsify(data.resolvedFromPool, 6)}</Text>
+                <Text style={styles.poolNote}>Resolved from pool {ellipsify(data.resolvedFromPool, 6)}</Text>
               ) : null}
 
               {data.reasons.length > 0 ? (
-                <View style={styles.reasonsBox}>
+                <View
+                  style={[
+                    styles.warningGroup,
+                    {
+                      backgroundColor: data.verdict === 'Red' ? Theme.status.redSoft : Theme.status.amberSoft,
+                      borderColor: pal.border,
+                    },
+                  ]}
+                >
+                  <Text style={[styles.warningGroupLabel, { color: pal.text }]}>
+                    {data.verdict === 'Red' ? 'CRITICAL SIGNALS' : 'WARNING SIGNALS'}
+                  </Text>
                   {data.reasons.map((r, i) => (
                     <Text key={i} style={styles.reasonLine}>
                       • {r}
@@ -78,75 +123,81 @@ export default function TokenScanScreen() {
                   ))}
                 </View>
               ) : (
-                <Text style={styles.cleanText}>No active critical rug or Token-2022 traps detected.</Text>
+                <View style={styles.passGroup}>
+                  <Text style={styles.passLabel}>PASS</Text>
+                  <Text style={styles.passText}>No active rug pull or Token-2022 trap extensions detected.</Text>
+                </View>
               )}
             </View>
 
-            <View style={styles.card}>
-              <Text style={styles.sectionTitle}>CoinGecko Market & Pool Telemetry</Text>
-              <View style={styles.rowBetween}>
-                <Text style={styles.kvKey}>Price (USD)</Text>
-                <Text style={styles.kvVal}>${data.coingecko.priceUsd.toPrecision(5)}</Text>
+            <View style={styles.metricGrid}>
+              <View style={styles.metricCell}>
+                <Text style={styles.metricLabel}>Price</Text>
+                <Text style={styles.metricVal}>{formatMicroPrice(data.coingecko.priceUsd)}</Text>
+                <Text style={[styles.metricSub, { color: deltaPositive ? Theme.status.safe : Theme.status.red }]}>
+                  {formatDeltaPct(data.coingecko.priceChange24hPct)} (24h)
+                </Text>
               </View>
-              <View style={styles.rowBetween}>
-                <Text style={styles.kvKey}>24h Change</Text>
-                <Text style={styles.kvVal}>{data.coingecko.priceChange24hPct.toFixed(2)}%</Text>
+              <View style={styles.metricCell}>
+                <Text style={styles.metricLabel}>Primary LP</Text>
+                <Text style={styles.metricVal}>{formatCompactUsd(data.coingecko.primaryPoolReserveUsd)}</Text>
+                <Text style={styles.metricSub}>Total {formatCompactUsd(data.coingecko.totalReserveUsd)}</Text>
               </View>
-              <View style={styles.rowBetween}>
-                <Text style={styles.kvKey}>Primary Pool Liquidity</Text>
-                <Text style={styles.kvVal}>${Math.round(data.coingecko.primaryPoolReserveUsd).toLocaleString()}</Text>
-              </View>
-              <View style={styles.rowBetween}>
-                <Text style={styles.kvKey}>GT Score</Text>
-                <Text style={styles.kvVal}>
+              <View style={styles.metricCell}>
+                <Text style={styles.metricLabel}>GT Score</Text>
+                <Text style={styles.metricVal}>
                   {data.coingecko.gtScore !== null ? data.coingecko.gtScore.toFixed(1) : 'Unscored'}
                 </Text>
+                <Text style={styles.metricSub}>GeckoTerminal</Text>
               </View>
-              <View style={styles.rowBetween}>
-                <Text style={styles.kvKey}>Top-10 Holders</Text>
-                <Text style={styles.kvVal}>
+              <View style={styles.metricCell}>
+                <Text style={styles.metricLabel}>Top-10 Holders</Text>
+                <Text style={styles.metricVal}>
                   {data.coingecko.top10HolderPct !== null ? `${data.coingecko.top10HolderPct.toFixed(1)}%` : 'N/A'}
                 </Text>
+                <Text style={styles.metricSub}>Concentration</Text>
               </View>
             </View>
 
             <View style={styles.card}>
               <Text style={styles.sectionTitle}>On-Chain SPL / Token-2022 Audit</Text>
-              <View style={styles.rowBetween}>
+              <View style={styles.kvRow}>
                 <Text style={styles.kvKey}>Token Program</Text>
                 <Text style={styles.kvVal}>{audit?.program ?? 'unknown'}</Text>
               </View>
-              <View style={styles.rowBetween}>
+              <View style={styles.kvRow}>
                 <Text style={styles.kvKey}>PermanentDelegate</Text>
                 <Text style={[styles.kvVal, audit?.permanentDelegate ? styles.dangerVal : styles.safeVal]}>
                   {audit?.permanentDelegate ? 'ACTIVE (RISK)' : 'None'}
                 </Text>
               </View>
-              <View style={styles.rowBetween}>
+              <View style={styles.kvRow}>
                 <Text style={styles.kvKey}>TransferHook</Text>
                 <Text style={[styles.kvVal, audit?.transferHookProgram ? styles.dangerVal : styles.safeVal]}>
                   {audit?.transferHookProgram ? 'ACTIVE (RISK)' : 'None'}
                 </Text>
               </View>
-              <View style={styles.rowBetween}>
+              <View style={styles.kvRow}>
                 <Text style={styles.kvKey}>TransferFee</Text>
                 <Text style={styles.kvVal}>{audit ? `${(audit.transferFeeBps / 100).toFixed(2)}%` : '0%'}</Text>
               </View>
-              <View style={styles.rowBetween}>
+              <View style={styles.kvRow}>
                 <Text style={styles.kvKey}>Pausable / Paused</Text>
                 <Text style={[styles.kvVal, audit?.paused ? styles.dangerVal : styles.safeVal]}>
                   {audit?.paused ? 'PAUSED' : audit?.pausable ? 'Enabled' : 'No'}
                 </Text>
               </View>
-              <View style={styles.rowBetween}>
+              <View style={styles.kvRow}>
                 <Text style={styles.kvKey}>Freeze Authority</Text>
-                <Text style={styles.kvVal}>
+                <Text style={[styles.kvVal, audit?.freezeAuthority ? styles.warnVal : styles.safeVal]}>
                   {audit?.freezeAuthority ? ellipsify(audit.freezeAuthority, 5) : 'Revoked'}
                 </Text>
               </View>
-              <View style={styles.rowBetween}>
+              <View style={styles.kvRow}>
                 <Text style={styles.kvKey}>Mint Authority</Text>
-                <Text style={styles.kvVal}>{audit?.mintAuthority ? ellipsify(audit.mintAuthority, 5) : 'Revoked'}</Text>
+                <Text style={[styles.kvVal, audit?.mintAuthority ? styles.warnVal : styles.safeVal]}>
+                  {audit?.mintAuthority ? ellipsify(audit.mintAuthority, 5) : 'Revoked'}
+                </Text>
               </View>
             </View>
 
@@ -166,53 +217,116 @@ export default function TokenScanScreen() {
 }
 
 const styles = StyleSheet.create({
-  screen: { flex: 1, backgroundColor: '#090D16' },
-  scroll: { padding: 16, gap: 14, paddingBottom: 84 },
-  loadingBox: { paddingVertical: 48, alignItems: 'center', gap: 12 },
-  loadingText: { color: '#94A3B8', fontSize: 13, textAlign: 'center' },
+  screen: { flex: 1, backgroundColor: Theme.bg.canvas },
+  scroll: { padding: 16, gap: 14, paddingBottom: 88 },
   verdictCard: {
-    backgroundColor: '#111827',
-    borderRadius: 16,
+    backgroundColor: Theme.bg.surface,
+    borderRadius: Theme.radius.xl,
     padding: 16,
-    borderWidth: 1.5,
-    gap: 8,
-  },
-  card: {
-    backgroundColor: '#111827',
-    borderColor: '#1F2937',
     borderWidth: 1,
-    borderRadius: 16,
-    padding: 16,
-    gap: 8,
+    gap: 12,
   },
-  badge: { paddingHorizontal: 10, paddingVertical: 4, borderRadius: 8 },
-  badgeText: { fontSize: 11, fontWeight: '800' },
-  exemptTag: { color: '#38BDF8', fontSize: 10, fontWeight: '800' },
-  tokenTitle: { color: '#F8FAFC', fontSize: 20, fontWeight: '800' },
-  mono: { color: '#94A3B8', fontSize: 11 },
-  poolNote: { color: '#38BDF8', fontSize: 11 },
-  reasonsBox: { marginTop: 4, gap: 4 },
-  reasonLine: { color: '#FCA5A5', fontSize: 13 },
-  cleanText: { color: '#34D399', fontSize: 13 },
-  sectionTitle: { color: '#F8FAFC', fontSize: 15, fontWeight: '700', marginBottom: 4 },
   rowBetween: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
-  kvKey: { color: '#94A3B8', fontSize: 13 },
-  kvVal: { color: '#F8FAFC', fontSize: 13, fontWeight: '700' },
-  safeVal: { color: '#34D399' },
-  dangerVal: { color: '#F87171' },
-  errorCard: { backgroundColor: '#7F1D1D', borderRadius: 16, padding: 16, gap: 10 },
-  errorTitle: { color: '#FEE2E2', fontSize: 16, fontWeight: '800' },
-  errorBody: { color: '#FECACA', fontSize: 13 },
-  backBtn: {
-    backgroundColor: '#1E293B',
-    borderColor: '#334155',
-    borderWidth: 1,
-    paddingVertical: 13,
-    borderRadius: 12,
+  badge: {
+    flexDirection: 'row',
     alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: Theme.radius.pill,
   },
-  backBtnText: { color: '#F8FAFC', fontWeight: '700', fontSize: 13 },
-  footer: { alignItems: 'center', marginTop: 8, gap: 4 },
-  attribution: { color: '#94A3B8', fontSize: 12, fontWeight: '600' },
-  disclaimer: { color: '#64748B', fontSize: 11, textAlign: 'center' },
+  dot: { width: 7, height: 7, borderRadius: 4 },
+  badgeText: { fontSize: 11, fontWeight: '800', letterSpacing: 0.4, ...TABULAR_NUMS },
+  exemptPill: {
+    backgroundColor: Theme.accent.limeSoft,
+    borderColor: Theme.accent.limeBorder,
+    borderWidth: 1,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: Theme.radius.pill,
+  },
+  exemptText: { color: Theme.accent.lime, fontSize: 10, fontWeight: '800' },
+  tokenHeader: { flexDirection: 'row', alignItems: 'center', gap: 12 },
+  tokenTitle: { color: Theme.text.primary, fontSize: 20, fontWeight: '800' },
+  mono: { fontFamily: MONO_FONT, color: Theme.text.secondary, fontSize: 11 },
+  poolNote: { color: Theme.accent.lime, fontSize: 11, fontWeight: '600' },
+  warningGroup: {
+    borderWidth: 1,
+    borderRadius: Theme.radius.md,
+    padding: 12,
+    gap: 6,
+  },
+  warningGroupLabel: { fontSize: 10, fontWeight: '900', letterSpacing: 0.7 },
+  reasonLine: { color: Theme.text.primary, fontSize: 13, lineHeight: 18 },
+  passGroup: {
+    backgroundColor: Theme.status.safeSoft,
+    borderColor: Theme.status.safeBorder,
+    borderWidth: 1,
+    borderRadius: Theme.radius.md,
+    padding: 12,
+    gap: 4,
+  },
+  passLabel: { color: Theme.status.safe, fontSize: 10, fontWeight: '900', letterSpacing: 0.7 },
+  passText: { color: Theme.text.primary, fontSize: 13 },
+  metricGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 10,
+  },
+  metricCell: {
+    width: '48%',
+    flexGrow: 1,
+    backgroundColor: Theme.bg.surface,
+    borderColor: Theme.border.hairline,
+    borderWidth: 1,
+    borderRadius: Theme.radius.lg,
+    padding: 14,
+    gap: 4,
+  },
+  metricLabel: { color: Theme.text.secondary, fontSize: 11, fontWeight: '700' },
+  metricVal: { color: Theme.text.primary, fontSize: 17, fontWeight: '800', ...TABULAR_NUMS },
+  metricSub: { color: Theme.text.muted, fontSize: 11, fontWeight: '600', ...TABULAR_NUMS },
+  card: {
+    backgroundColor: Theme.bg.surface,
+    borderColor: Theme.border.hairline,
+    borderWidth: 1,
+    borderRadius: Theme.radius.xl,
+    padding: 16,
+    gap: 10,
+  },
+  sectionTitle: { color: Theme.text.primary, fontSize: 15, fontWeight: '800', marginBottom: 2 },
+  kvRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    paddingVertical: 3,
+  },
+  kvKey: { color: Theme.text.secondary, fontSize: 13 },
+  kvVal: { color: Theme.text.primary, fontSize: 13, fontWeight: '700', ...TABULAR_NUMS },
+  safeVal: { color: Theme.status.safe },
+  warnVal: { color: Theme.status.amber },
+  dangerVal: { color: Theme.status.red },
+  errorCard: {
+    backgroundColor: Theme.status.redDeep,
+    borderColor: Theme.status.redBorder,
+    borderWidth: 1,
+    borderRadius: Theme.radius.xl,
+    padding: 16,
+    gap: 12,
+  },
+  errorTitle: { color: '#FEE2E2', fontSize: 16, fontWeight: '800' },
+  errorBody: { color: '#FECACA', fontSize: 13, lineHeight: 19 },
+  backBtn: {
+    height: 48,
+    backgroundColor: Theme.bg.elevated,
+    borderColor: Theme.border.active,
+    borderWidth: 1,
+    borderRadius: Theme.radius.md,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  backBtnText: { color: Theme.text.primary, fontWeight: '800', fontSize: 13 },
+  footer: { alignItems: 'center', marginTop: 4, gap: 3 },
+  attribution: { color: Theme.text.secondary, fontSize: 11, fontWeight: '600' },
+  disclaimer: { color: Theme.text.muted, fontSize: 10, textAlign: 'center' },
 })
