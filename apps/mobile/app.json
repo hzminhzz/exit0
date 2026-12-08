@@ -3,7 +3,7 @@
     "name": "Exit0",
     "slug": "exit0",
     "owner": "hzminhzz",
-    "version": "0.1.0",
+    "version": "1.0.0",
     "orientation": "portrait",
     "icon": "./assets/images/icon.png",
     "scheme": "exit0",
@@ -21,7 +21,7 @@
       "blockedPermissions": ["android.permission.SYSTEM_ALERT_WINDOW"],
       "predictiveBackGestureEnabled": false,
       "package": "com.exit0.app",
-      "versionCode": 5
+      "versionCode": 6
     },
     "web": {
       "output": "static",
@@ -71,6 +71,13 @@
               "updatePeriodMillis": 1800000
             }
           ]
+        }
+      ],
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "Exit0 uses the camera on-device to scan Solana token and wallet QR codes.",
+          "recordAudioAndroid": false
         }
       ],
       [

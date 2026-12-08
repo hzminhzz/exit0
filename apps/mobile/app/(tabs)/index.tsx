@@ -14,12 +14,14 @@ import {
   View,
 } from 'react-native'
 import { SafeAreaView } from 'react-native-safe-area-context'
+import { CoinGeckoAttribution } from '@/components/coingecko-attribution'
 import { ChevronDownGlyph, ChevronRightGlyph } from '@/components/icons'
 import { useSeekerWallet } from '@/components/seeker-wallet-provider'
 import { useExit0Session } from '@/components/session-provider'
 import { HeroSkeleton, PositionRowSkeleton } from '@/components/skeleton-card'
 import { TokenAvatar } from '@/components/token-avatar'
 import {
+  formatCompactUsd,
   formatDeltaPct,
   formatUiAmount,
   formatUsd,
@@ -34,6 +36,8 @@ import {
   fetchEjectQuote,
   fetchWalletPositions,
   registerWatch,
+  resolveSkrAddress,
+  setPortfolioMode,
   type ActiveSirenInfo,
   type PortfolioMode,
   type PositionShieldItem,
@@ -91,6 +95,22 @@ const PositionRow = React.memo(function PositionRow({
           <Text style={styles.posBalance} numberOfLines={1}>
             {formatUiAmount(pos.balanceUi)} {pos.symbol}
           </Text>
+          {pos.reserveUsd > 0 || pos.token2022Flags.length > 0 ? (
+            <View style={styles.posMetaChips}>
+              {pos.reserveUsd > 0 ? (
+                <View style={styles.metaPill}>
+                  <Text style={styles.metaPillText}>LP {formatCompactUsd(pos.reserveUsd)}</Text>
+                </View>
+              ) : null}
+              {pos.token2022Flags.slice(0, 2).map((flag) => (
+                <View key={flag} style={[styles.metaPill, styles.metaPillWarn]}>
+                  <Text style={[styles.metaPillText, styles.metaPillWarnText]} numberOfLines={1}>
+                    {flag}
+                  </Text>
+                </View>
+              ))}
+            </View>
+          ) : null}
         </View>
         <View style={styles.posRight}>
           <Text style={styles.posValue}>${formatUsd(pos.valueUsd)}</Text>
@@ -138,6 +158,10 @@ export default function ShieldHomeScreen() {
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
   const [manualRefreshing, setManualRefreshing] = useState(false)
   const [harborsExpanded, setHarborsExpanded] = useState(false)
+  const [walletPnl, setWalletPnl] = useState<{
+    readonly totalRealizedPnlUsd: number
+    readonly totalUnrealizedPnlUsd: number
+  } | null>(null)
   const seenAlertsRef = useRef<Map<string, number>>(new Map())
 
   useEffect(() => {
@@ -160,6 +184,13 @@ export default function ShieldHomeScreen() {
       return 15000
     },
     queryFn: () => fetchWalletPositions(session!.token, session!.wallet),
+  })
+
+  const skrQuery = useQuery({
+    queryKey: ['skr-reverse', session?.wallet],
+    enabled: Boolean(session?.wallet),
+    staleTime: 60 * 60 * 1000,
+    queryFn: () => resolveSkrAddress(session!.wallet),
   })
 
   const prefetchEjectQuote = useCallback(
@@ -244,15 +275,43 @@ export default function ShieldHomeScreen() {
     return () => clearInterval(timer)
   }, [activeSirenKey, isFocused, isAppActive])
 
-  async function handleConnect() {
+  async function finishArmSession(nextSession: Awaited<ReturnType<typeof authenticateWithWallet>>) {
+    setBusyMessage('Arming Wallet Shield...')
+    const watchRes = await registerWatch(nextSession.token, undefined, true)
+    if (watchRes.pnl) {
+      setWalletPnl(watchRes.pnl)
+    }
+    if (watchRes.positionsData) {
+      queryClient.setQueryData(['wallet-positions', nextSession.wallet], watchRes.positionsData)
+      persistPositionsSnapshot(nextSession.wallet, watchRes.positionsData)
+    }
+    await syncAndroidWidget(watchRes.summary)
+    await setActiveSession(nextSession)
+    void tryGetExpoPushToken().then((pushToken) => {
+      if (pushToken) {
+        void registerWatch(nextSession.token, pushToken).catch(() => undefined)
+      }
+    })
+  }
+
+  async function handleConnectAndArm() {
     setErrorMsg(null)
+    setBusyMessage('Connecting & signing in (1 prompt)...')
     try {
-      await connect()
+      const nextSession = await authenticateWithWallet({
+        walletAddress: account?.address.toString(),
+        connect,
+        signIn,
+        signMessages,
+      })
+      await finishArmSession(nextSession)
     } catch (err) {
       const msg = formatError(err)
       if (!msg.toLowerCase().includes('cancel')) {
         setErrorMsg(msg)
       }
+    } finally {
+      setBusyMessage(null)
     }
   }
 
@@ -263,29 +322,37 @@ export default function ShieldHomeScreen() {
     try {
       const nextSession = await authenticateWithWallet({
         walletAddress: account.address.toString(),
+        connect,
         signIn,
         signMessages,
       })
-      setBusyMessage('Arming Wallet Shield...')
-      // Register watch immediately without blocking on Expo push token retrieval
-      const watchRes = await registerWatch(nextSession.token, undefined, true)
-      if (watchRes.positionsData) {
-        queryClient.setQueryData(['wallet-positions', nextSession.wallet], watchRes.positionsData)
-        persistPositionsSnapshot(nextSession.wallet, watchRes.positionsData)
-      }
-      await syncAndroidWidget(watchRes.summary)
-      await setActiveSession(nextSession)
-      // Sync Expo push token in background so login stays instant
-      void tryGetExpoPushToken().then((pushToken) => {
-        if (pushToken) {
-          void registerWatch(nextSession.token, pushToken).catch(() => undefined)
-        }
-      })
+      await finishArmSession(nextSession)
     } catch (err) {
       const msg = formatError(err)
       if (!msg.toLowerCase().includes('cancel')) {
         setErrorMsg(msg)
       }
+    } finally {
+      setBusyMessage(null)
+    }
+  }
+
+  async function handleLaunchSyntheticDemo() {
+    if (!session) return
+    setErrorMsg(null)
+    setBusyMessage('Loading live CoinGecko Synthetic Demo...')
+    try {
+      const res = await setPortfolioMode(session.token, { mode: 'synthetic' })
+      if (res.positionsData) {
+        queryClient.setQueryData(['wallet-positions', session.wallet], res.positionsData)
+        persistPositionsSnapshot(session.wallet, res.positionsData)
+      } else {
+        await queryClient.invalidateQueries({ queryKey: ['wallet-positions', session.wallet] })
+      }
+      await syncAndroidWidget(res.summary)
+      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success)
+    } catch (err) {
+      setErrorMsg(formatError(err))
     } finally {
       setBusyMessage(null)
     }
@@ -344,6 +411,7 @@ export default function ShieldHomeScreen() {
             mode: pos.simMode ?? '',
             status: pos.status,
             symbol: pos.symbol,
+            reason: pos.reasons[0] || `Trigger: ${pos.lastTrigger}`,
           },
         })
         return
@@ -390,10 +458,16 @@ export default function ShieldHomeScreen() {
         <View style={styles.topBar}>
           <View style={styles.brandRow}>
             <Text style={styles.brand}>EXIT0</Text>
-            {session?.seekerVerified ? (
-              <View style={styles.seekerPill}>
-                <Text style={styles.seekerPillText}>SEEKER</Text>
-              </View>
+            {session ? (
+              session.seekerVerified ? (
+                <Pressable style={styles.seekerPill} onPress={() => router.push('/(tabs)/sandbox')}>
+                  <Text style={styles.seekerPillText}>SEEKER SGT • 20×</Text>
+                </Pressable>
+              ) : (
+                <Pressable style={styles.stdTierPill} onPress={() => router.push('/(tabs)/sandbox')}>
+                  <Text style={styles.stdTierPillText}>STD {session.watchCap}× • SGT 20×</Text>
+                </Pressable>
+              )
             ) : null}
           </View>
           {session ? (
@@ -431,7 +505,17 @@ export default function ShieldHomeScreen() {
               Monitors long-tail holdings for LP drains, insider dumps, and Token-2022 traps — with pre-quoted emergency
               Slide-to-Eject into USDC, USDY, or Gold.
             </Text>
-            <SeekerConnectButton onPress={handleConnect} style={{ height: 56 }} theme="dark" />
+            <SeekerConnectButton onPress={() => void handleConnectAndArm()} style={{ height: 56 }} theme="dark" />
+            {busyMessage ? (
+              <View style={styles.inlineBusy}>
+                <ActivityIndicator color={Theme.accent.lime} size="small" />
+                <Text style={styles.onboardBody}>{busyMessage}</Text>
+              </View>
+            ) : (
+              <Text style={styles.onboardFoot}>
+                1-tap Sign-In With Solana (zero gas) • Verifies Seeker Genesis Token &amp; .skr identity
+              </Text>
+            )}
           </View>
         ) : !session ? (
           <View style={styles.onboardCard}>
@@ -491,6 +575,7 @@ export default function ShieldHomeScreen() {
                           mode: activeSiren.simMode ?? '',
                           status: 'Red',
                           symbol: activeSiren.symbol,
+                          reason: activeSiren.reason,
                         },
                       })
                     }
@@ -524,10 +609,12 @@ export default function ShieldHomeScreen() {
                         SHIELD {summary?.status ?? 'GREEN'}
                       </Text>
                     </View>
-                    <Text style={styles.monoSmall}>
+                    <Text style={styles.monoSmall} numberOfLines={1}>
                       {activeMode === 'shadow' && shadowAddr
                         ? `Mirror ${ellipsify(shadowAddr, 4)}`
-                        : ellipsify(session.wallet, 5)}
+                        : skrQuery.data?.domain
+                          ? `${skrQuery.data.domain} • ${ellipsify(session.wallet, 4)}`
+                          : ellipsify(session.wallet, 5)}
                     </Text>
                   </View>
 
@@ -541,6 +628,17 @@ export default function ShieldHomeScreen() {
                       monitored
                     </Text>
                   </View>
+                  {activeMode === 'live' &&
+                  walletPnl &&
+                  (Math.abs(walletPnl.totalRealizedPnlUsd) >= 0.01 ||
+                    Math.abs(walletPnl.totalUnrealizedPnlUsd) >= 0.01) ? (
+                    <Text style={styles.heroPnlSub}>
+                      CoinGecko PnL: Realized {walletPnl.totalRealizedPnlUsd >= 0 ? '+' : '-'}$
+                      {formatUsd(Math.abs(walletPnl.totalRealizedPnlUsd))} • Unrealized{' '}
+                      {walletPnl.totalUnrealizedPnlUsd >= 0 ? '+' : '-'}$
+                      {formatUsd(Math.abs(walletPnl.totalUnrealizedPnlUsd))}
+                    </Text>
+                  ) : null}
 
                   {activeMode !== 'live' ? (
                     <Pressable style={styles.simStrip} onPress={() => router.push('/(tabs)/sandbox')}>
@@ -565,11 +663,26 @@ export default function ShieldHomeScreen() {
                   <View style={styles.emptyCard}>
                     <Text style={styles.emptyTitle}>All Clear — No High-Risk Positions</Text>
                     <Text style={styles.emptyBody}>
-                      No risky long-tail tokens ≥ $0.10 detected. Blue-chips (SOL, USDC, LSTs) are allowlisted. Test
-                      Synthetic Demo, Shadow Whale, or Fire Drill in Sandbox.
+                      No risky long-tail tokens ≥ $0.10 detected. Blue-chips (SOL, USDC, LSTs) are allowlisted. Launch a
+                      live CoinGecko-priced Synthetic Demo in 1 tap — zero SOL spent.
                     </Text>
+                    <Pressable
+                      testID="empty-launch-synthetic-btn"
+                      style={[styles.limeBtn, Boolean(busyMessage) && styles.btnDisabled]}
+                      onPress={() => void handleLaunchSyntheticDemo()}
+                      disabled={Boolean(busyMessage)}
+                    >
+                      {busyMessage ? (
+                        <View style={styles.inlineBusy}>
+                          <ActivityIndicator color={Theme.text.inverse} size="small" />
+                          <Text style={styles.limeBtnText}>{busyMessage}</Text>
+                        </View>
+                      ) : (
+                        <Text style={styles.limeBtnText}>LAUNCH LIVE SYNTHETIC DEMO</Text>
+                      )}
+                    </Pressable>
                     <Pressable style={styles.emptyCta} onPress={() => router.push('/(tabs)/sandbox')}>
-                      <Text style={styles.emptyCtaText}>Open Sandbox &amp; Fire Drill →</Text>
+                      <Text style={styles.emptyCtaText}>Shadow Watch (.skr) &amp; Fire Drill →</Text>
                     </Pressable>
                   </View>
                 ) : (
@@ -617,10 +730,7 @@ export default function ShieldHomeScreen() {
           </>
         )}
 
-        <View style={styles.footer}>
-          <Text style={styles.attribution}>Data by CoinGecko API</Text>
-          <Text style={styles.disclaimer}>Exit0 computed risk signal — not a CoinGecko field</Text>
-        </View>
+        <CoinGeckoAttribution />
       </ScrollView>
     </SafeAreaView>
   )
@@ -646,6 +756,32 @@ const styles = StyleSheet.create({
     borderRadius: Theme.radius.pill,
   },
   seekerPillText: { color: Theme.accent.lime, fontSize: 10, fontWeight: '800', letterSpacing: 0.6 },
+  stdTierPill: {
+    backgroundColor: Theme.bg.elevated,
+    borderColor: Theme.border.hairline,
+    borderWidth: 1,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: Theme.radius.pill,
+  },
+  stdTierPillText: { color: Theme.text.secondary, fontSize: 10, fontWeight: '700', letterSpacing: 0.4 },
+  onboardFoot: { fontSize: 11, color: Theme.text.muted, textAlign: 'center', lineHeight: 16 },
+  heroPnlSub: { fontSize: 11, color: Theme.text.secondary, ...TABULAR_NUMS },
+  posMetaChips: { flexDirection: 'row', flexWrap: 'wrap', gap: 5, marginTop: 4 },
+  metaPill: {
+    backgroundColor: Theme.bg.elevated,
+    borderColor: Theme.border.hairline,
+    borderWidth: 1,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 5,
+  },
+  metaPillWarn: {
+    backgroundColor: Theme.status.amberSoft,
+    borderColor: Theme.status.amberBorder,
+  },
+  metaPillText: { color: Theme.text.secondary, fontSize: 10, fontWeight: '700', ...TABULAR_NUMS },
+  metaPillWarnText: { color: Theme.status.amber },
   modeChip: {
     flexDirection: 'row',
     alignItems: 'center',

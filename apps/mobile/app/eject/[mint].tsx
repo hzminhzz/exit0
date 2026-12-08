@@ -15,6 +15,7 @@ import {
   View,
 } from 'react-native'
 import { SafeAreaView } from 'react-native-safe-area-context'
+import { CoinGeckoAttribution } from '@/components/coingecko-attribution'
 import { useSeekerWallet } from '@/components/seeker-wallet-provider'
 import { useExit0Session } from '@/components/session-provider'
 import { QuoteSkeleton } from '@/components/skeleton-card'
@@ -90,6 +91,7 @@ export default function EjectScreen() {
     mode?: string
     status?: string
     symbol?: string
+    reason?: string
   }>()
 
   const mint = params.mint || ''
@@ -294,6 +296,11 @@ export default function EjectScreen() {
           <Text style={styles.monoSmall} numberOfLines={1} ellipsizeMode="middle">
             {mint}
           </Text>
+          {params.reason ? (
+            <View style={styles.reasonBanner}>
+              <Text style={styles.reasonBannerText}>{params.reason}</Text>
+            </View>
+          ) : null}
         </View>
 
         <View style={styles.card}>
@@ -416,10 +423,7 @@ export default function EjectScreen() {
           </View>
         ) : null}
 
-        <View style={styles.footer}>
-          <Text style={styles.attribution}>Data by CoinGecko API</Text>
-          <Text style={styles.disclaimer}>Exit0 computed risk signal — not a CoinGecko field</Text>
-        </View>
+        <CoinGeckoAttribution />
       </ScrollView>
 
       {phase !== 'ejected' && phase !== 'reconciling' ? (
@@ -468,6 +472,15 @@ const styles = StyleSheet.create({
   alertBadge: { color: Theme.status.redBright, fontSize: 10, fontWeight: '900', letterSpacing: 0.7 },
   alertTitle: { color: Theme.text.primary, fontSize: 18, fontWeight: '800' },
   monoSmall: { fontFamily: MONO_FONT, color: '#FCA5A5', fontSize: 11 },
+  reasonBanner: {
+    backgroundColor: 'rgba(127, 29, 29, 0.55)',
+    borderColor: Theme.status.redBorder,
+    borderWidth: 1,
+    borderRadius: Theme.radius.sm,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+  },
+  reasonBannerText: { color: '#FEE2E2', fontSize: 12, lineHeight: 17, fontWeight: '600' },
   card: {
     backgroundColor: Theme.bg.surface,
     borderColor: Theme.border.hairline,

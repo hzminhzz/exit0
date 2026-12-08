@@ -49,7 +49,7 @@ export async function configureCriticalNotifications(): Promise<boolean> {
       {
         identifier: ACTION_SILENCE_ALARM,
         buttonTitle: 'SILENCE SIREN',
-        options: { opensAppToForeground: true },
+        options: { opensAppToForeground: false },
       },
     ])
 
@@ -102,6 +102,7 @@ export async function fireLocalThreatNotification(params: ThreatNotificationPayl
           symbol: params.symbol ?? '',
           status: params.status ?? 'Red',
           alarm: params.alarm ?? 'Siren',
+          reason: params.body,
           isDrill: Boolean(params.isDrill),
           isSimulated: Boolean(params.isSimulated),
           simMode: params.simMode ?? '',
@@ -136,6 +137,7 @@ export async function scheduleLockscreenAlarmTest(params: {
         symbol: params.symbol,
         status: 'Red',
         alarm: 'Siren',
+        reason: 'Simulated 48% LP drain — tap EJECT NOW → USDC immediately.',
         isDrill: Boolean(params.isDrill),
         isSimulated: Boolean(params.isSimulated),
         simMode: params.simMode ?? '',

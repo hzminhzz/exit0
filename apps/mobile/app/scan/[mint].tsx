@@ -3,6 +3,8 @@ import { useLocalSearchParams, useRouter } from 'expo-router'
 import React, { useEffect } from 'react'
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native'
 import { SafeAreaView } from 'react-native-safe-area-context'
+import { CoinGeckoAttribution } from '@/components/coingecko-attribution'
+import { HoldersSparkline } from '@/components/holders-sparkline'
 import { useExit0Session } from '@/components/session-provider'
 import { HeroSkeleton, PositionRowSkeleton } from '@/components/skeleton-card'
 import { TokenAvatar } from '@/components/token-avatar'
@@ -78,11 +80,18 @@ export default function TokenScanScreen() {
                     VERDICT {data.verdict.toUpperCase()} • {data.score}/100
                   </Text>
                 </View>
-                {data.exempt ? (
-                  <View style={styles.exemptPill}>
-                    <Text style={styles.exemptText}>ALLOWLISTED</Text>
-                  </View>
-                ) : null}
+                <View style={styles.pillCluster}>
+                  {data.coingecko.coingeckoCoinId ? (
+                    <View style={styles.verifiedPill}>
+                      <Text style={styles.verifiedText}>COINGECKO VERIFIED</Text>
+                    </View>
+                  ) : null}
+                  {data.exempt ? (
+                    <View style={styles.exemptPill}>
+                      <Text style={styles.exemptText}>ALLOWLISTED</Text>
+                    </View>
+                  ) : null}
+                </View>
               </View>
 
               <View style={styles.tokenHeader}>
@@ -132,7 +141,7 @@ export default function TokenScanScreen() {
 
             <View style={styles.metricGrid}>
               <View style={styles.metricCell}>
-                <Text style={styles.metricLabel}>Price</Text>
+                <Text style={styles.metricLabel}>Price &amp; 24h</Text>
                 <Text style={styles.metricVal}>{formatMicroPrice(data.coingecko.priceUsd)}</Text>
                 <Text style={[styles.metricSub, { color: deltaPositive ? Theme.status.safe : Theme.status.red }]}>
                   {formatDeltaPct(data.coingecko.priceChange24hPct)} (24h)
@@ -144,18 +153,100 @@ export default function TokenScanScreen() {
                 <Text style={styles.metricSub}>Total {formatCompactUsd(data.coingecko.totalReserveUsd)}</Text>
               </View>
               <View style={styles.metricCell}>
-                <Text style={styles.metricLabel}>GT Score</Text>
-                <Text style={styles.metricVal}>
-                  {data.coingecko.gtScore !== null ? data.coingecko.gtScore.toFixed(1) : 'Unscored'}
+                <Text style={styles.metricLabel}>5m / 15m Velocity</Text>
+                <Text
+                  style={[
+                    styles.metricVal,
+                    {
+                      color:
+                        (data.coingecko.priceChangeM5Pct ?? 0) <= -15
+                          ? Theme.status.red
+                          : (data.coingecko.priceChangeM5Pct ?? 0) >= 0
+                            ? Theme.status.safe
+                            : Theme.text.primary,
+                    },
+                  ]}
+                >
+                  {formatDeltaPct(data.coingecko.priceChangeM5Pct ?? 0)}
                 </Text>
-                <Text style={styles.metricSub}>GeckoTerminal</Text>
+                <Text style={styles.metricSub}>
+                  15m {formatDeltaPct(data.coingecko.priceChangeM15Pct ?? 0)} • 24h Vol{' '}
+                  {formatCompactUsd(data.coingecko.h24VolumeUsd ?? 0)}
+                </Text>
               </View>
               <View style={styles.metricCell}>
-                <Text style={styles.metricLabel}>Top-10 Holders</Text>
+                <Text style={styles.metricLabel}>Holders &amp; Top-10</Text>
                 <Text style={styles.metricVal}>
-                  {data.coingecko.top10HolderPct !== null ? `${data.coingecko.top10HolderPct.toFixed(1)}%` : 'N/A'}
+                  {data.coingecko.holdersCount !== null ? data.coingecko.holdersCount.toLocaleString('en-US') : 'N/A'}
                 </Text>
-                <Text style={styles.metricSub}>Concentration</Text>
+                <Text style={styles.metricSub}>
+                  Top-10:{' '}
+                  {data.coingecko.top10HolderPct !== null ? `${data.coingecko.top10HolderPct.toFixed(1)}%` : 'N/A'} • GT{' '}
+                  {data.coingecko.gtScore !== null ? data.coingecko.gtScore.toFixed(0) : '—'}
+                </Text>
+              </View>
+            </View>
+
+            <HoldersSparkline
+              series={data.coingecko.holdersSeries ?? []}
+              drawdownPct={data.coingecko.holderDrawdownPct ?? null}
+            />
+
+            <View style={styles.card}>
+              <Text style={styles.sectionTitle}>Stage 1/2 Pre-Rug Intelligence</Text>
+              <View style={styles.kvRow}>
+                <Text style={styles.kvKey}>7d Holder Exodus</Text>
+                <Text
+                  style={[
+                    styles.kvVal,
+                    (data.coingecko.holderDrawdownPct ?? 0) <= -20
+                      ? styles.dangerVal
+                      : (data.coingecko.holderDrawdownPct ?? 0) <= -10
+                        ? styles.warnVal
+                        : styles.safeVal,
+                  ]}
+                >
+                  {data.coingecko.holderDrawdownPct !== undefined && data.coingecko.holderDrawdownPct !== null
+                    ? `${data.coingecko.holderDrawdownPct > 0 ? '+' : ''}${data.coingecko.holderDrawdownPct.toFixed(1)}%`
+                    : 'No 7d series'}
+                </Text>
+              </View>
+              <View style={styles.kvRow}>
+                <Text style={styles.kvKey}>Sybil Wash-Farm Trap</Text>
+                <Text style={[styles.kvVal, data.coingecko.frozenSybilHolders ? styles.dangerVal : styles.safeVal]}>
+                  {data.coingecko.frozenSybilHolders ? 'DETECTED (FROZEN HOLDERS)' : 'Clear'}
+                </Text>
+              </View>
+              <View style={styles.kvRow}>
+                <Text style={styles.kvKey}>Bot Tape / Dust Trades</Text>
+                <Text
+                  style={[
+                    styles.kvVal,
+                    data.coingecko.clipBotDetected || (data.coingecko.tradeDustPct ?? 0) >= 85
+                      ? styles.dangerVal
+                      : styles.safeVal,
+                  ]}
+                >
+                  {data.coingecko.clipBotDetected
+                    ? 'CLIP-BOT DETECTED'
+                    : data.coingecko.tradeDustPct !== undefined && data.coingecko.tradeDustPct !== null
+                      ? `${data.coingecko.tradeDustPct.toFixed(1)}% dust`
+                      : 'Organic'}
+                </Text>
+              </View>
+              <View style={styles.kvRow}>
+                <Text style={styles.kvKey}>5m Order Flow (Buys / Sells)</Text>
+                <Text style={styles.kvVal}>
+                  {data.coingecko.m5Buys ?? 0}B / {data.coingecko.m5Sells ?? 0}S
+                </Text>
+              </View>
+              <View style={styles.kvRow}>
+                <Text style={styles.kvKey}>GT Creation Score</Text>
+                <Text style={styles.kvVal}>
+                  {data.coingecko.gtScoreCreation !== undefined && data.coingecko.gtScoreCreation !== null
+                    ? `${data.coingecko.gtScoreCreation.toFixed(0)}/100`
+                    : 'N/A'}
+                </Text>
               </View>
             </View>
 
@@ -207,10 +298,7 @@ export default function TokenScanScreen() {
           </>
         ) : null}
 
-        <View style={styles.footer}>
-          <Text style={styles.attribution}>Data by CoinGecko API</Text>
-          <Text style={styles.disclaimer}>Exit0 computed risk signal — not a CoinGecko field</Text>
-        </View>
+        <CoinGeckoAttribution />
       </ScrollView>
     </SafeAreaView>
   )
@@ -237,6 +325,16 @@ const styles = StyleSheet.create({
   },
   dot: { width: 7, height: 7, borderRadius: 4 },
   badgeText: { fontSize: 11, fontWeight: '800', letterSpacing: 0.4, ...TABULAR_NUMS },
+  pillCluster: { flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap', justifyContent: 'flex-end' },
+  verifiedPill: {
+    backgroundColor: Theme.status.safeSoft,
+    borderColor: Theme.status.safeBorder,
+    borderWidth: 1,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: Theme.radius.pill,
+  },
+  verifiedText: { color: Theme.status.safe, fontSize: 10, fontWeight: '800' },
   exemptPill: {
     backgroundColor: Theme.accent.limeSoft,
     borderColor: Theme.accent.limeBorder,

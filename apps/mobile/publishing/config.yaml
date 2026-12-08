@@ -1,0 +1,38 @@
+# Solana dApp Store Publishing Metadata (com.exit0.app)
+# Use with: dapp-store --apk-file <signed-release.apk> --keypair <publisher.json> --whats-new "Initial release"
+publisher:
+  name: Exit0
+  website: https://exit0-8ceb0.web.app
+  email: minhvh.coding@gmail.com
+  support_email: minhvh.coding@gmail.com
+app:
+  name: Exit0
+  android_package: com.exit0.app
+  urls:
+    license_url: https://github.com/hzminhzz/exit0/blob/main/LICENSE
+    copyright_url: https://github.com/hzminhzz/exit0/blob/main/LICENSE
+    privacy_policy_url: https://exit0-8ceb0.web.app/privacy
+    website: https://exit0-8ceb0.web.app
+  media:
+    - purpose: icon
+      uri: ./assets/icon-512.png
+    - purpose: banner
+      uri: ./assets/banner-1200x600.png
+release:
+  catalog:
+    en-US:
+      name: Exit0 — Wallet Shield
+      short_description: 1-swipe rug-pull escape & CoinGecko pre-rug shield for Solana Seeker.
+      long_description: >-
+        Exit0 is a native Android emergency wallet shield for Solana Seeker and MWA wallets.
+        Powered by CoinGecko Onchain data and live Token-2022 mint extension audits, Exit0
+        detects LP drains, holder exodus, Sybil wash-farm traps, and dangerous authority
+        extensions — firing Android lockscreen siren alerts, updating a 4x2 home-screen
+        widget, and executing single-flight Slide-to-Eject swaps into USDC, USDY, GLDx, or
+        XAUT0 via Jupiter v1. Includes Seeker Genesis Token (SGT) 4x watch capacity, .skr
+        domain resolution, on-device QR scanner, and Share-to-Scan from any DEX app.
+      new_in_version: Initial release (v1.0.0) with CoinGecko Stage 1/2 pre-rug telemetry, .skr domains, QR scanner, SGT verification, and FCM alerts.
+      saga_features: Seeker Connect MWA, Seeker Genesis Token (SGT) 20-token tier, .skr domain resolution, arm64-v8a native build.
+  android_details:
+    locales:
+      - en-US

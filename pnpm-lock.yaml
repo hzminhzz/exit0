@@ -16,6 +16,9 @@ importers:
       '@exit0/shield-machine':
         specifier: workspace:*
         version: link:../../packages/shield-machine
+      '@solana-mobile/skr-domain':
+        specifier: ^1.1.1
+        version: 1.1.1(@solana/kit@8.6.0(typescript@6.0.3))
       '@solana-mobile/skr-genesis-token':
         specifier: ^1.0.1
         version: 1.0.1(@solana/kit@8.6.0(typescript@6.0.3))
@@ -1027,6 +1030,12 @@ packages:
   '@smithy/util-utf8@3.0.0':
     resolution: {integrity: sha512-rUeT12bxFnplYDe815GXbq/oixEGHfRFFtcTF3YdDi/JaENIM6aSYYLJydG83UNzLXeRI5K8abYd/8Sp/QM0kA==}
     engines: {node: '>=16.0.0'}
+
+  '@solana-mobile/skr-domain@1.1.1':
+    resolution: {integrity: sha512-siJzYMKcnRiUWynrp+xjWfdKiK3nd2P63ilErS7BDOYeRGCrVwpYXn8TEdZY91VmuxjgLzkJBq1EGr+wPeWuhw==}
+    engines: {node: '>=20.18.0'}
+    peerDependencies:
+      '@solana/kit': '>=5.0.0'
 
   '@solana-mobile/skr-genesis-token@1.0.1':
     resolution: {integrity: sha512-8DqnX0/euzWPVIGcsvR7QrKeNzApO8zBw8fRy+HTm1Nzbpn7M5O09YDSJKT7IsSjRLdmO1rpdnu8xMg03O+ZDg==}
@@ -3447,6 +3456,10 @@ snapshots:
     dependencies:
       '@smithy/util-buffer-from': 3.0.0
       tslib: 2.9.1
+
+  '@solana-mobile/skr-domain@1.1.1(@solana/kit@8.6.0(typescript@6.0.3))':
+    dependencies:
+      '@solana/kit': 8.6.0(typescript@6.0.3)
 
   '@solana-mobile/skr-genesis-token@1.0.1(@solana/kit@8.6.0(typescript@6.0.3))':
     dependencies:

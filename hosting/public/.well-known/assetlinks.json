@@ -1,0 +1,15 @@
+[
+  {
+    "relation": [
+      "delegate_permission/common.handle_all_urls",
+      "delegate_permission/common.get_login_creds"
+    ],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "com.exit0.app",
+      "sha256_cert_fingerprints": [
+        "98:46:7E:C9:02:E0:60:08:B9:4A:14:48:25:17:E9:33:EC:96:52:95:74:62:53:16:F3:F0:5C:21:B0:D1:DB:E8"
+      ]
+    }
+  }
+]

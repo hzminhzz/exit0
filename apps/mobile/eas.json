@@ -24,6 +24,7 @@
       }
     },
     "production": {
+      "environment": "production",
       "android": {
         "buildType": "apk"
       },
@@ -32,6 +33,7 @@
       }
     },
     "dapp-store": {
+      "environment": "production",
       "android": {
         "buildType": "apk"
       },

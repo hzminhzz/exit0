@@ -1,3 +1,9 @@
+import {
+  getPrimarySkrDomain,
+  getSkrDomains,
+  normalizeSkrName,
+  resolveSkrDomain,
+} from "@solana-mobile/skr-domain";
 import { getSeekerGenesisTokens } from "@solana-mobile/skr-genesis-token";
 import {
   AccountState,
@@ -24,11 +30,15 @@ function nonZero(addr: string | null | undefined): string | null {
 }
 
 async function rpcJson<T>(rpcUrl: string, method: string, params: unknown[]): Promise<T> {
-  const res = await fetch(rpcUrl, {
+  const init: RequestInit = {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
-  });
+  };
+  if (typeof AbortSignal !== "undefined" && "timeout" in AbortSignal) {
+    init.signal = AbortSignal.timeout(8000);
+  }
+  const res = await fetch(rpcUrl, init);
   if (!res.ok) {
     throw new Error(`Solana RPC ${method} HTTP ${res.status}`);
   }
@@ -211,6 +221,51 @@ export async function fetchWalletSgtMints(
   const rpc = createSolanaRpc(rpcUrl);
   const tokens = await getSeekerGenesisTokens(rpc, address(walletAddress));
   return tokens.map((token) => String(token.mint));
+}
+
+export function normalizeSkrDomainInput(raw: string): string {
+  return normalizeSkrName(raw);
+}
+
+export async function resolveSkrDomainForward(
+  rpcUrl: string,
+  normalizedDomain: string,
+): Promise<{
+  readonly domain: string;
+  readonly address: string;
+  readonly expiresAt: string | null;
+} | null> {
+  const rpc = createSolanaRpc(rpcUrl);
+  const resolved = await resolveSkrDomain(rpc, normalizedDomain);
+  if (!resolved) return null;
+  const rawExp: unknown = resolved.expiresAt;
+  const expiresAt =
+    rawExp instanceof Date
+      ? rawExp.toISOString()
+      : typeof rawExp === "number" || typeof rawExp === "bigint"
+        ? new Date(Number(rawExp) * 1000).toISOString()
+        : null;
+  return {
+    domain: normalizedDomain,
+    address: String(resolved.owner),
+    expiresAt,
+  };
+}
+
+export async function resolveSkrAddressReverse(
+  rpcUrl: string,
+  walletAddress: string,
+): Promise<{ readonly domain: string; readonly isPrimary: boolean } | null> {
+  const rpc = createSolanaRpc(rpcUrl);
+  const owner = address(walletAddress);
+  const primary = await getPrimarySkrDomain(rpc, owner);
+  if (primary) {
+    return { domain: primary, isPrimary: true };
+  }
+  const owned = await getSkrDomains(rpc, owner).catch(() => [] as string[]);
+  const fallback = owned[0] ?? null;
+  if (!fallback) return null;
+  return { domain: fallback, isPrimary: false };
 }
 
 export async function getWalletTokenBalanceRaw(

@@ -27,6 +27,7 @@ function IntentAndNotificationBridge() {
         mint?: string
         symbol?: string
         status?: string
+        reason?: string
         isDrill?: boolean
         isSimulated?: boolean
         simMode?: string
@@ -34,6 +35,7 @@ function IntentAndNotificationBridge() {
       if (!data?.mint) return
 
       if (response.actionIdentifier === ACTION_SILENCE_ALARM) {
+        await Notifications.dismissNotificationAsync(reqId).catch(() => undefined)
         const session = await loadSavedSession()
         if (session) {
           await acknowledgeAlarm(session.token, {
@@ -54,6 +56,7 @@ function IntentAndNotificationBridge() {
           mode: data.simMode ?? '',
           status: data.status ?? 'Red',
           symbol: data.symbol ?? '',
+          reason: data.reason ?? '',
         },
       })
     },

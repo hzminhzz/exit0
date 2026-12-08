@@ -1,103 +1,106 @@
 # Exit0
 
-Exit0 is a Solana Mobile emergency wallet shield for Seeker and Android MWA wallets. It monitors long-tail Solana token holdings for LP drains, Token-2022 authority traps, insider dumps, and rapid drawdowns, and lets traders execute single-flight Slide-to-Eject swaps into Safe Harbor assets (`USDC`, `USDY`, `GLDx`, `XAUT0`).
+**1-Swipe Escape From Rug Pulls on Solana Seeker & Android.**
 
-> **Data by CoinGecko API** — All risk scores, threat levels, and eject recommendations are **Exit0 computed risk signals — not CoinGecko fields**.
+Exit0 is a native, non-custodial Android emergency wallet shield built for Solana Seeker and Mobile Wallet Adapter (MWA) wallets. It monitors long-tail Solana holdings for liquidity drains, 7-day holder exodus, Sybil wash-farm traps, and Token-2022 authority traps — firing MAX-priority Android lockscreen siren alerts, updating a 4×2 home-screen shield widget, and executing single-flight haptic Slide-to-Eject swaps into Safe Harbor assets (`USDC`, `USDY`, `GLDx`, `XAUT0`).
+
+> **[Data by CoinGecko API](https://www.coingecko.com/en/api)** — All risk scores, threat levels, and eject recommendations are **Exit0 computed risk signals — not CoinGecko fields**.
+
+- **Standalone Release APK (arm64-v8a):** [Download Latest GitHub Release APK](https://github.com/hzminhzz/exit0/releases/latest)
+- **Live API:** `https://exit0-api.minhvh-coding.workers.dev` (`/health`, `/.well-known/assetlinks.json`, `/privacy`)
+- **Hosted Site & Privacy Policy (Firebase Hosting):** `https://exit0-8ceb0.web.app` ([Privacy Policy](https://exit0-8ceb0.web.app/privacy))
+- **Built for the Long Tail Hackathon (Dec 2026):** All code written from scratch starting December 7, 2026.
+
+## Screenshots
+
+> *Capture 2–4 device screenshots / Slide-to-Eject GIF from the final signed Release APK into `docs/screenshots/` before final submission.*
 
 ## Core Domain Terms
 
-- **Wallet Shield**: Aggregate worst-case threat posture (`Green`, `Amber`, `Red`, `Ejecting`, `Ejected`), 24h PnL summary, and riskiest active holding across a connected Solana wallet (surfaced on the dashboard and the 4×2 Android Home-Screen Widget).
-- **Position Shield**: Stateful monitored holding keyed by `(wallet, mint, epoch)` and governed by the formally verified `@exit0/shield-machine` (Dafny + Z3 + Quint). Each epoch enforces cooldowns, authenticated actor permissions (`Monitor`, `WalletOwner`, `System`), single-flight 100% emergency ejection, and terminal `Ejected` status upon confirmed exit.
-- **Token Scan**: Stateless pre-trade or Share-to-Scan risk report for any Solana token mint (or DEX pool URL resolved to its base mint), combining CoinGecko telemetry with live Solana Token-2022 mint extension decoding.
+- **Wallet Shield**: Aggregate worst-case threat posture (`Green`, `Amber`, `Red`, `Ejecting`, `Ejected`), 24h PnL summary, CoinGecko realized/unrealized PnL, and riskiest active holding across a connected Solana wallet (rendered on Shield home and the 4×2 Android Home-Screen Widget).
+- **Position Shield**: Stateful monitored holding keyed by `(wallet, mint, epoch)` governed by the formally verified `@exit0/shield-machine` (Dafny + Z3 + Quint, 67 proofs across 12,000 traces). Enforces cooldowns, authenticated actor roles (`Monitor`, `WalletOwner`, `System`), single-flight 100% emergency ejection, and terminal `Ejected` state upon confirmed exit.
+- **Token Audit**: Stateless pre-trade, QR-scan, or Share-to-Scan risk report for any Solana token mint (or DEX pool URL resolved to its base mint), combining CoinGecko Onchain pre-rug intelligence (7d holder sparkline, Sybil/bot tape, 5m/15m velocity, primary LP) with live Token-2022 mint extension decoding.
 
-## How CoinGecko API Is Used
+## How Coingecko API Is Used
 
-- **Portfolio & PnL**: `GET /onchain/wallets/{address}/balances?networks=solana&value_usd_min=1` and `GET /onchain/wallets/{address}/pnl?networks=solana` hydrate monitored holdings and wallet PnL.
-- **Credit-Safe Baseline Monitoring**: 30s batched `GET /onchain/simple/networks/solana/token_price/{addresses}` (`include_total_reserve_in_usd=true`, `include_24hr_price_change=true`, `include_24hr_vol=true`) plus 5m `GET /onchain/networks/solana/tokens/multi/{addresses}?include=top_pools` track reserve deltas and short-window sell pressure within strict daily credit budgets.
-- **On-Demand Real-Time Streaming**: CoinGecko WebSocket (`wss://stream.coingecko.com/v1`, `G1` `OnchainSimpleTokenPrice` and `G5` `OnchainPoolStats`) attaches only for active foreground sessions (5m idle TTL), `Amber`/`Red` triage (15m TTL), or Fire Drills, capped globally at `<= 10` mints.
-- **Token Scan & Triage**: `GET /onchain/networks/solana/tokens/{address}/info`, `top_holders`, `trades`, and `pools/{address}` (for Dexscreener/GeckoTerminal pool-link resolution).
-- All CoinGecko API keys stay strictly server-side in `apps/api` (never in the mobile app or repository).
+All CoinGecko Pro API calls run strictly server-side in `apps/api` (`x-cg-pro-api-key` never enters the mobile APK or repository), guarded by a daily credit circuit breaker (`DAILY_CREDIT_CAP`, default `20,000`) and a 45-second Cloudflare Edge Cache on public scans:
 
-## How Solana Is Used
+- **Portfolio & Wallet PnL**: `GET /onchain/wallets/{address}/balances?networks=solana&value_usd_min=0.1` and `GET /onchain/wallets/{address}/pnl?networks=solana` hydrate monitored holdings (`>= $0.10`), allowlisted safe harbors, and wallet PnL.
+- **Credit-Safe Baseline & Foreground Sweeps**: Batched `GET /onchain/simple/networks/solana/token_price/{addresses}` (`include_total_reserve_in_usd=true`, `include_24hr_price_change=true`, `include_24hr_vol=true`) plus `GET /onchain/networks/solana/tokens/multi/{addresses}?include=top_pools` track reserve drawdowns, 5m/15m price velocity, and 5m buy/sell flow on 15-minute Cloudflare Cron ticks (0 idle credit burn when no active mints) and 30-second foreground sweeps.
+- **Stage 1/2 Pre-Rug Intelligence & Token Audit**:
+  - `GET /onchain/networks/solana/tokens/{address}/info` (CoinGecko Verified ID for regulated RWA false-positive gating, GT Score, creation score, top-10 concentration, holder count)
+  - `GET /onchain/networks/solana/tokens/{address}/holders_chart?days=7` (7-day holder trajectory sparkline, holder exodus drawdown, frozen Sybil holder detection)
+  - `GET /onchain/networks/solana/tokens/{address}/trades` (on-demand bot tape / dust trade & clip-bot verification)
+  - `GET /onchain/networks/solana/pools/{address}?include=base_token` (DexScreener / GeckoTerminal pool URL resolution to base mint)
+- **Attribution**: Clickable `Data by CoinGecko API` attribution and computed-signal disclaimer are displayed across every mobile screen (`Shield`, `Scan`, `Token Audit`, `Emergency Eject`, `Sandbox`), the 4×2 Android widget, the hosted web page, and API JSON responses.
 
-- **Wallet & Signing**: Mobile Wallet Adapter via `@solana-mobile/seeker-connect-react-native` and `@solana/kit` on Android; server-issued Sign-In With Solana (SIWS) with atomic single-use nonces and address-derived signature verification (`@solana/wallet-standard-util`).
-- **Seeker Genesis Token (SGT)**: Server-side mainnet verification via `@solana-mobile/skr-genesis-token` grants the Verified Seeker badge and expanded monitoring tier.
-- **Token-2022 Extension Inspection**: Batched Solana mainnet `getMultipleAccounts` decoded via `@solana-program/token-2022` flags `PermanentDelegate`, `TransferHook`, `TransferFeeConfig`, `Pausable`, `DefaultAccountState`, `MintCloseAuthority`, and active SPL authorities.
-- **Emergency Execution**: Server-orchestrated Jupiter Swap v1 (`/swap/v1/quote` + `/swap/v1/swap`) with `numRequiredSignatures === 1` verification, pre-flight `simulateTransaction({ sigVerify: false })`, MWA on-device signing, and `getSignatureStatuses` confirmation up to `lastValidBlockHeight`.
+## How Solana Mobile Is Used
+
+- **1-Tap Seeker Connect & MWA 2.0**: Native Android wallet connection and signing via `@solana-mobile/seeker-connect-react-native` and `@solana/kit`. Uses 1-prompt Sign-In With Solana (SIWS) with atomic Postgres single-use nonces (`@solana/wallet-standard-util`), with verified Ed25519 `signMessages` fallback (`64B` detached or MWA `message || 64B` payload) and exact `Content-Type: application/json` Digital Asset Links (`/.well-known/assetlinks.json`).
+- **Seeker Genesis Token (SGT)**: Server-side mainnet SGT verification via `@solana-mobile/skr-genesis-token` unlocks the **Verified Seeker** badge and 4× Shield capacity (20 monitored tokens vs 5 standard), with graceful RPC degradation and clear status visibility for non-Seeker devices.
+- **`.skr` Domain Resolution**: Server-side mainnet forward and reverse `.skr` resolution via `@solana-mobile/skr-domain` (`POST /v1/skr/resolve-domain` and `POST /v1/skr/resolve-address`), displaying `name.skr` alongside the connected wallet address and letting users mirror any `.skr` wallet in Shadow Watch.
+- **Mobile-Native Android Surface**: MAX-priority alarm notification channel (`exit0-critical-v2`) with custom siren audio (`exit0_siren.wav`) + `EJECT NOW → USDC` / `SILENCE SIREN` actions + Firebase Cloud Messaging (FCM), haptic Reanimated `Slide-to-Eject`, native 4×2 Android home-screen widget (`react-native-android-widget`), on-device camera QR scanner (`expo-camera`), and Android `ACTION_SEND` Share-to-Scan (`expo-share-intent`).
+- **Token-2022 & Jupiter v1 Execution**: Batched mainnet `getMultipleAccounts` decoded via `@solana-program/token-2022` flags `PermanentDelegate`, `TransferHook`, `TransferFeeConfig`, `Pausable`, `DefaultAccountState`, `MintCloseAuthority`, and live authority mutations. Emergency swaps use server-orchestrated Jupiter Swap v1 (`/swap/v1/quote` + `/swap/v1/swap`) with `numRequiredSignatures === 1` enforcement, pre-flight `simulateTransaction({ sigVerify: false })`, MWA on-device signing, and blockheight-bounded reconciliation.
 
 ## Architecture & Packages
 
 - `packages/shield-machine`: Formally verified Vibestack state machine (`spec/index.md`, Dafny 4.11 + Z3 + Quint, Effect 4.1.1).
-- `apps/api`: Cloudflare Workers (`workerd` + `nodejs_compat`) backed by a single-writer SQLite Durable Object (`Exit0CoordinatorDO`) and `@exit0/shield-machine` (primary), with a Node 26 + Effect 4.1.1 + built-in `node:sqlite` fallback (`Dockerfile` / `railway.toml`).
-- `apps/mobile`: Standalone Expo / React Native Android app (`com.exit0.app`) with Seeker Connect, 4×2 `Exit0Shield` Android widget, Share-to-Scan (`expo-share-intent`), and `expo-notifications`.
+- `apps/api`: Stateless Cloudflare Workers (`workerd` + `nodejs_compat`) backed by **Neon Postgres 18** (`NEON_DATABASE_URL`, HTTP SQL driver) with 15-minute Cloudflare Cron ticks (`*/15 * * * *`) and 45s Edge Cache for public token scans. Includes an optional Durable Object (`Exit0CoordinatorDO`) fallback when `NEON_DATABASE_URL` is unset.
+- `apps/mobile`: Standalone Expo 58 / React Native 0.88 native Android app (`com.exit0.app`, `arm64-v8a`), dApp Store publishing metadata (`apps/mobile/publishing/`), and EAS `dapp-store` APK build profile.
+- `hosting/`: Firebase Hosting static site (`exit0-8ceb0.web.app`) serving the landing page, Privacy Policy (`/privacy`), Terms (`/terms`), and Android Digital Asset Links.
 
 ## Local Setup
 
-Requires **Node 26+** and **pnpm 11+** for `packages/shield-machine` and `apps/api`, and **npm** for `apps/mobile`.
+Requires **Node 26+** (for `vibestack` formal proofs & `apps/api`), **pnpm 11+**, and **npm** (for `apps/mobile`).
 
 ```bash
+# 1. Configure environment templates (never commit real secrets)
 cp .env.example .env
-# Fill in COINGECKO_API_KEY and SOLANA_MAINNET_RPC_URL in .env
+cp apps/api/.dev.vars.example apps/api/.dev.vars
+cp apps/mobile/.env.example apps/mobile/.env
 
-# 1. Verify formal proofs and state machine tests
+# 2. Verify formal proofs and state machine tests (requires Node >= 26)
 pnpm check:machine
 
-# 2. Typecheck and test API
-pnpm typecheck:api
-pnpm test:api
+# 3. Typecheck, test, and dry-run bundle the API
+pnpm --filter @exit0/api run typecheck
+pnpm --filter @exit0/api run typecheck:worker
+pnpm --filter @exit0/api run test
+pnpm --filter @exit0/api run deploy:dry-run
 
-# 3. Run API locally
-pnpm dev:api
+# 4. Run full API locally via Wrangler
+pnpm --filter @exit0/api run dev:cf
 ```
 
-## Deploying `apps/api` to Cloudflare Workers + SQLite Durable Objects (Primary)
+## Deploying Backend & Firebase
 
-`apps/api` runs on Cloudflare Workers (`workerd` + `nodejs_compat`) backed by a single-writer SQLite Durable Object (`Exit0CoordinatorDO`) defined in `apps/api/wrangler.jsonc`. Zero secrets are stored in `wrangler.jsonc`.
+### Cloudflare Workers + Neon Postgres 18
 
 ```bash
 cd apps/api
-
-# 1. Authenticate Wrangler (interactive login or export CLOUDFLARE_API_TOKEN)
-npx wrangler whoami
-
-# 2. Set production secrets (never in wrangler.jsonc)
 npx wrangler secret put COINGECKO_API_KEY
 npx wrangler secret put SOLANA_MAINNET_RPC_URL
+npx wrangler secret put NEON_DATABASE_URL
 npx wrangler secret put SESSION_SIGNING_SECRET
-
-# 3. Verify bundle + deploy
-pnpm run typecheck:worker
-pnpm run deploy:dry-run
 pnpm run deploy:cf
 ```
 
-After deploy, verify `GET https://<worker>.<subdomain>.workers.dev/health`, `GET https://<worker>.<subdomain>.workers.dev/favicon.ico`, and `GET https://<worker>.<subdomain>.workers.dev/.well-known/assetlinks.json` (served with exact `Content-Type: application/json` without `; charset=utf-8`, required by `solana-mobile/digital-asset-links-android` for MWA 2.0 Android identity verification).
+### Firebase Hosting & Android FCM (`exit0-8ceb0`)
 
-## Building the Android APK (EAS)
+```bash
+# Deploy landing page, /privacy, /terms, and /.well-known/assetlinks.json
+npx -y firebase-tools@latest deploy --only hosting --project exit0-8ceb0
 
-`apps/mobile` is standalone `npm` (CNG-managed; never commit `apps/mobile/android/`) and pins `arm64-v8a` via `plugins/with-arm64-only.js`.
+# Fetch Android google-services.json (kept gitignored locally & stored as EAS file secret)
+npx -y firebase-tools@latest apps:sdkconfig ANDROID <ANDROID_APP_ID> --project exit0-8ceb0 > apps/mobile/google-services.json
+```
+
+## Building the Standalone Release APK (EAS)
 
 ```bash
 cd apps/mobile
-npm run format:check && npx tsc --noEmit && npm run lint:check
-npx vitest run --exclude scripts/reset-project.test.ts
+npm run format:check && npx tsc --noEmit && npm run lint:check && npm run test
 
-# Internal preview APK
-eas build --platform android --profile preview --non-interactive --wait
-
-# Solana dApp Store release APK
+# Build release-signed arm64-v8a standalone APK for Solana dApp Store & Judges
 eas build --platform android --profile dapp-store --non-interactive --wait
 ```
-
-## Fallback: Deploying `apps/api` to Railway (Node 26 Docker)
-
-1. Create a new Railway service pointed at this repository (`railway.toml` automatically selects `apps/api/Dockerfile` on `node:26-slim` with `/health` healthcheck).
-2. Attach a persistent volume mounted at `/data`.
-3. Configure service environment variables:
-   - `SQLITE_PATH=/data/exit0.sqlite`
-   - `PUBLIC_API_ORIGIN=https://<your-service>.up.railway.app`
-   - `COINGECKO_API_KEY=<your-analyst-key>`
-   - `SOLANA_MAINNET_RPC_URL=<your-dedicated-mainnet-rpc>`
-   - `DAILY_CREDIT_CAP=20000`
-   - `SGT_DEV_ALLOWLIST=<optional-comma-separated-wallets>`
-4. Verify `GET https://<your-service>.up.railway.app/health` and `GET https://<your-service>.up.railway.app/favicon.ico`.

@@ -4,6 +4,8 @@ import { useRouter } from 'expo-router'
 import React, { useEffect, useState } from 'react'
 import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native'
 import { SafeAreaView } from 'react-native-safe-area-context'
+import { CoinGeckoAttribution } from '@/components/coingecko-attribution'
+import { QrScannerModal } from '@/components/qr-scanner-modal'
 import { useSeekerWallet } from '@/components/seeker-wallet-provider'
 import { useExit0Session } from '@/components/session-provider'
 import { TokenAvatar } from '@/components/token-avatar'
@@ -11,6 +13,8 @@ import { MONO_FONT, Theme } from '@/constants/theme'
 import {
   fetchWalletPositions,
   resetFireDrill,
+  resolveSkrAddress,
+  resolveSkrDomain,
   setPortfolioMode,
   simulatePositionThreat,
   triggerFireDrill,
@@ -36,6 +40,7 @@ export default function SandboxTabScreen() {
   const [shadowInput, setShadowInput] = useState('')
   const [shadowError, setShadowError] = useState<string | null>(null)
   const [noticeMsg, setNoticeMsg] = useState<string | null>(null)
+  const [qrVisible, setQrVisible] = useState(false)
 
   useEffect(() => {
     if (!noticeMsg) return
@@ -49,6 +54,13 @@ export default function SandboxTabScreen() {
     queryFn: () => fetchWalletPositions(session!.token, session!.wallet),
   })
 
+  const skrQuery = useQuery({
+    queryKey: ['skr-reverse', session?.wallet],
+    enabled: Boolean(session?.wallet),
+    staleTime: 60 * 60 * 1000,
+    queryFn: () => resolveSkrAddress(session!.wallet),
+  })
+
   const activeMode: PortfolioMode = positionsQuery.data?.portfolioMode ?? 'live'
   const shadowAddr = positionsQuery.data?.shadowWallet ?? null
   const hasActiveDrill = Boolean(positionsQuery.data?.positions.some((p) => p.isDrill))
@@ -60,20 +72,33 @@ export default function SandboxTabScreen() {
     if (!session) return
     setErrorMsg(null)
     setShadowError(null)
+    let resolvedLabel: string | null = null
     if (mode === 'shadow') {
       const trimmed = (shadowWallet ?? '').trim()
-      if (!BASE58_PUBKEY_RE.test(trimmed)) {
-        setShadowError('Invalid Solana wallet address — paste a valid base58 public key (32–44 characters).')
+      if (trimmed.toLowerCase().endsWith('.skr') || trimmed.includes('.')) {
+        setBusyMessage(`Resolving ${trimmed}...`)
+        try {
+          const resolved = await resolveSkrDomain(trimmed)
+          shadowWallet = resolved.address
+          resolvedLabel = `${resolved.domain} (${ellipsify(resolved.address, 4)})`
+        } catch (err) {
+          setBusyMessage(null)
+          setShadowError(formatError(err))
+          return
+        }
+      } else if (!BASE58_PUBKEY_RE.test(trimmed)) {
+        setShadowError('Enter a .skr domain (e.g. alice.skr) or valid Solana base58 wallet address.')
         return
+      } else {
+        shadowWallet = trimmed
       }
-      shadowWallet = trimmed
     }
 
     setBusyMessage(
       mode === 'synthetic'
         ? 'Loading Synthetic Demo Portfolio...'
         : mode === 'shadow'
-          ? 'Mirroring live Shadow Wallet...'
+          ? `Mirroring ${resolvedLabel ?? 'Shadow Wallet'}...`
           : 'Switching to Live Wallet ($0.10+)...',
     )
     try {
@@ -86,13 +111,11 @@ export default function SandboxTabScreen() {
       }
       await syncAndroidWidget(res.summary)
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success)
-      setNoticeMsg(
-        mode === 'synthetic'
-          ? 'Synthetic Portfolio active — return to Shield tab to test Slide-to-Eject.'
-          : mode === 'shadow'
-            ? `Shadow Watch mirroring ${ellipsify(shadowWallet ?? '', 5)} — simulated eject enabled.`
-            : 'Live Wallet monitoring active ($0.10+ holdings).',
-      )
+      if (mode === 'synthetic' || mode === 'shadow') {
+        router.replace('/')
+        return
+      }
+      setNoticeMsg('Live Wallet monitoring active ($0.10+ holdings).')
     } catch (err) {
       const msg = formatError(err)
       if (mode === 'shadow') setShadowError(msg)
@@ -232,7 +255,8 @@ export default function SandboxTabScreen() {
             <View style={styles.card}>
               <Text style={styles.cardTitle}>Portfolio Mode</Text>
               <Text style={styles.cardBody}>
-                Switch between your live wallet ($0.10+), Synthetic Demo ($793 live-priced basket), or Shadow Watch.
+                Switch between your live wallet ($0.10+), Synthetic Demo (live CoinGecko-priced basket), or Shadow
+                Watch.
               </Text>
               <View style={styles.modeRow}>
                 <Pressable
@@ -278,21 +302,27 @@ export default function SandboxTabScreen() {
                 ) : null}
               </View>
               <Text style={styles.cardBody}>
-                Mirror any public Solana wallet with live CoinGecko prices, Token-2022 audits, and simulated eject.
+                Mirror any Solana wallet or .skr domain with live CoinGecko prices, Token-2022 audits, and simulated
+                eject.
               </Text>
-              <TextInput
-                testID="shadow-wallet-input"
-                style={styles.input}
-                placeholder="Paste Solana base58 wallet address..."
-                placeholderTextColor={Theme.text.muted}
-                value={shadowInput}
-                onChangeText={(txt) => {
-                  setShadowInput(txt)
-                  if (shadowError) setShadowError(null)
-                }}
-                autoCapitalize="none"
-                autoCorrect={false}
-              />
+              <View style={styles.shadowInputRow}>
+                <TextInput
+                  testID="shadow-wallet-input"
+                  style={[styles.input, { flex: 1 }]}
+                  placeholder="Enter alice.skr or base58 wallet..."
+                  placeholderTextColor={Theme.text.muted}
+                  value={shadowInput}
+                  onChangeText={(txt) => {
+                    setShadowInput(txt)
+                    if (shadowError) setShadowError(null)
+                  }}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                />
+                <Pressable testID="shadow-qr-btn" style={styles.qrBtn} onPress={() => setQrVisible(true)}>
+                  <Text style={styles.qrBtnText}>QR</Text>
+                </Pressable>
+              </View>
               {shadowError ? (
                 <View testID="shadow-error-banner" style={styles.errorBox}>
                   <Text style={styles.errorText}>{shadowError}</Text>
@@ -379,24 +409,64 @@ export default function SandboxTabScreen() {
             </View>
 
             <View style={styles.card}>
-              <Text style={styles.cardTitle}>Session &amp; Device</Text>
+              <Text style={styles.cardTitle}>Android 4×2 Home-Screen Widget</Text>
+              <Text style={styles.cardBody}>
+                Long-press your Android home screen → Widgets → Exit0 Wallet Shield. Updates live threat status, 24h
+                PnL, and 1-tap Eject deep-link directly from your home screen.
+              </Text>
+            </View>
+
+            <View style={styles.card}>
+              <Text style={styles.cardTitle}>Seeker Identity &amp; Session</Text>
               <View style={styles.rowBetween}>
                 <Text style={styles.kvKey}>Connected Wallet</Text>
-                <Text style={styles.monoVal}>{ellipsify(session.wallet, 6)}</Text>
+                <Text style={styles.monoVal}>
+                  {skrQuery.data?.domain
+                    ? `${skrQuery.data.domain} • ${ellipsify(session.wallet, 4)}`
+                    : ellipsify(session.wallet, 6)}
+                </Text>
               </View>
               <View style={styles.rowBetween}>
-                <Text style={styles.kvKey}>Seeker Tier</Text>
-                <Text style={styles.kvVal}>
+                <Text style={styles.kvKey}>Seeker Genesis Token</Text>
+                <Text style={[styles.kvVal, session.seekerVerified && { color: Theme.accent.lime }]}>
                   {session.seekerVerified ? 'Verified Seeker (20 cap)' : `Standard (${session.watchCap} cap)`}
                 </Text>
               </View>
+              {session.sgtMints.length > 0 ? (
+                <View style={styles.rowBetween}>
+                  <Text style={styles.kvKey}>SGT Mint</Text>
+                  <Text style={styles.monoVal}>{ellipsify(session.sgtMints[0]!, 6)}</Text>
+                </View>
+              ) : (
+                <Text style={styles.cardBody}>
+                  Hold a Seeker Genesis Token (SGT) on mainnet to automatically unlock 4× Shield capacity (20 monitored
+                  tokens vs 5 standard).
+                </Text>
+              )}
               <Pressable style={styles.disconnectBtn} onPress={() => void handleDisconnect()}>
                 <Text style={styles.disconnectBtnText}>Disconnect Wallet</Text>
               </Pressable>
             </View>
           </>
         )}
+
+        <CoinGeckoAttribution />
       </ScrollView>
+      <QrScannerModal
+        visible={qrVisible}
+        title="Scan Wallet QR"
+        hint="Point camera at a Solana wallet or .skr QR code"
+        onClose={() => setQrVisible(false)}
+        onScanned={(rawValue) => {
+          const clean =
+            rawValue
+              .replace(/^solana:/i, '')
+              .split('?')[0]
+              ?.trim() || rawValue.trim()
+          setShadowInput(clean)
+          void handleSwitchMode('shadow', clean)
+        }}
+      />
     </SafeAreaView>
   )
 }
@@ -444,6 +514,18 @@ const styles = StyleSheet.create({
     borderRadius: Theme.radius.pill,
   },
   activeTagText: { color: Theme.accent.lime, fontSize: 10, fontWeight: '800' },
+  shadowInputRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  qrBtn: {
+    height: 46,
+    paddingHorizontal: 14,
+    borderRadius: Theme.radius.md,
+    backgroundColor: Theme.bg.elevated,
+    borderColor: Theme.border.active,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  qrBtnText: { color: Theme.text.primary, fontSize: 12, fontWeight: '800' },
   input: {
     backgroundColor: Theme.bg.elevated,
     borderColor: Theme.border.hairline,

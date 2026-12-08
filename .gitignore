@@ -32,6 +32,13 @@ apps/mobile/*.apk
 apps/mobile/*.aab
 apps/mobile/*.jks
 apps/mobile/*.keystore
+google-services.json
+apps/mobile/google-services.json
+
+# Firebase local cache & debug logs
+.firebase/
+firebase-debug.log
+firebase-debug.*.log
 
 # OS / IDE
 .DS_Store

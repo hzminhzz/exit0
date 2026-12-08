@@ -13,7 +13,12 @@ export async function syncAndroidWidget(summary: WalletShieldSummary): Promise<v
     status: summary.status,
     pnl24hUsd: summary.pnl24hUsd,
     riskiestSymbol: summary.riskiestSymbol,
+    riskiestRawSymbol: summary.riskiestRawSymbol ?? undefined,
     riskiestMint: summary.riskiestMint ?? undefined,
+    riskiestStatus: summary.riskiestStatus,
+    riskiestIsDrill: summary.riskiestIsDrill,
+    riskiestIsSimulated: summary.riskiestIsSimulated,
+    riskiestSimMode: summary.riskiestSimMode ?? null,
     riskiestDetail: summary.riskiestDetail,
     updatedLabel: summary.updatedLabel || 'Data by CoinGecko API',
   }

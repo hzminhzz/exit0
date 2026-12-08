@@ -17,6 +17,7 @@ export interface Exit0Session {
   readonly wallet: string
   readonly seekerVerified: boolean
   readonly sgtMints: ReadonlyArray<string>
+  readonly sgtCheckDegraded?: boolean
   readonly watchCap: number
 }
 
@@ -25,7 +26,12 @@ export interface WalletShieldSummary {
   readonly pnl24hUsd: string
   readonly totalValueUsd: number
   readonly riskiestSymbol: string
+  readonly riskiestRawSymbol?: string | null
   readonly riskiestMint: string | null
+  readonly riskiestStatus?: ShieldStatus
+  readonly riskiestIsDrill?: boolean
+  readonly riskiestIsSimulated?: boolean
+  readonly riskiestSimMode?: 'synthetic' | 'shadow' | null
   readonly riskiestDetail: string
   readonly updatedLabel: string
   readonly updatedAt: number
@@ -93,6 +99,11 @@ export interface WalletPositionsResponse {
   readonly disclaimer: string
 }
 
+export interface HolderChartPoint {
+  readonly ts: number
+  readonly count: number
+}
+
 export interface TokenScanResponse {
   readonly mint: string
   readonly resolvedFromPool: string | null
@@ -107,10 +118,22 @@ export interface TokenScanResponse {
   readonly coingecko: {
     readonly coingeckoCoinId: string | null
     readonly gtScore: number | null
+    readonly gtScoreCreation?: number | null
     readonly holdersCount: number | null
+    readonly holderDrawdownPct?: number | null
+    readonly frozenSybilHolders?: boolean
+    readonly tradeDustPct?: number | null
+    readonly clipBotDetected?: boolean
     readonly top10HolderPct: number | null
     readonly priceUsd: number
+    readonly priceChangeM5Pct?: number
+    readonly priceChangeM15Pct?: number
     readonly priceChange24hPct: number
+    readonly h24VolumeUsd?: number
+    readonly m5Buys?: number
+    readonly m5Sells?: number
+    readonly m5VolumeUsd?: number
+    readonly holdersSeries?: ReadonlyArray<HolderChartPoint>
     readonly primaryPoolAddress: string | null
     readonly primaryPoolReserveUsd: number
     readonly totalReserveUsd: number
@@ -325,7 +348,8 @@ function buildFallbackMessage(payload: NonceResponse['payload'], walletAddress: 
 }
 
 export async function authenticateWithWallet(params: {
-  readonly walletAddress: string
+  readonly walletAddress?: string
+  readonly connect?: () => Promise<{ readonly address: { toString(): string } }>
   readonly signIn: (payload?: SeekerSignInPayload) => Promise<SeekerSignInResult>
   readonly signMessages: (message: Uint8Array) => Promise<Uint8Array>
 }): Promise<Exit0Session> {
@@ -334,7 +358,7 @@ export async function authenticateWithWallet(params: {
   let verifyBody: Record<string, unknown>
   try {
     const siwsResult = await params.signIn({
-      address: params.walletAddress,
+      ...(params.walletAddress ? { address: params.walletAddress } : {}),
       chainId: payload.chainId,
       domain: payload.domain,
       expirationTime: payload.expirationTime,
@@ -344,19 +368,35 @@ export async function authenticateWithWallet(params: {
       uri: payload.uri,
       version: payload.version,
     })
+    const signedAddress = siwsResult.address?.toString() || params.walletAddress
+    if (!signedAddress) {
+      throw new Error('Wallet did not return an account address')
+    }
     verifyBody = {
-      address: params.walletAddress,
+      address: signedAddress,
       nonce: payload.nonce,
       mode: 'siws',
       signature: Array.from(siwsResult.signature),
       signedMessage: Array.from(siwsResult.signedMessage),
     }
-  } catch {
-    const fallbackText = buildFallbackMessage(payload, params.walletAddress)
+  } catch (siwsErr) {
+    const errMsg = siwsErr instanceof Error ? siwsErr.message : String(siwsErr)
+    if (errMsg.toLowerCase().includes('cancel')) {
+      throw siwsErr
+    }
+    let resolvedAddress = params.walletAddress
+    if (!resolvedAddress && params.connect) {
+      const connected = await params.connect()
+      resolvedAddress = connected.address.toString()
+    }
+    if (!resolvedAddress) {
+      throw siwsErr
+    }
+    const fallbackText = buildFallbackMessage(payload, resolvedAddress)
     const msgBytes = new TextEncoder().encode(fallbackText)
     const sigBytes = await params.signMessages(msgBytes)
     verifyBody = {
-      address: params.walletAddress,
+      address: resolvedAddress,
       nonce: payload.nonce,
       mode: 'message',
       signature: Array.from(sigBytes),
@@ -371,9 +411,46 @@ export async function authenticateWithWallet(params: {
   return session
 }
 
+export async function resolveSkrDomain(domain: string): Promise<{
+  readonly domain: string
+  readonly address: string
+  readonly expiresAt: string | null
+}> {
+  return apiJson('/v1/skr/resolve-domain', {
+    method: 'POST',
+    body: JSON.stringify({ domain }),
+  })
+}
+
+export async function resolveSkrAddress(address: string): Promise<{
+  readonly address: string
+  readonly domain: string
+  readonly isPrimary: boolean
+} | null> {
+  try {
+    const res = await fetch(apiUrl('/v1/skr/resolve-address'), {
+      method: 'POST',
+      headers: {
+        accept: 'application/json',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ address }),
+    })
+    if (res.status === 404 || !res.ok) return null
+    return (await res.json()) as {
+      readonly address: string
+      readonly domain: string
+      readonly isPrimary: boolean
+    }
+  } catch {
+    return null
+  }
+}
+
 export async function registerWatch(token: string, pushToken?: string, resetToLive?: boolean) {
   return apiJsonWithForegroundRetry<{
     ok: boolean
+    pnl?: { readonly totalRealizedPnlUsd: number; readonly totalUnrealizedPnlUsd: number }
     summary: WalletShieldSummary
     positionsData?: WalletPositionsResponse
   }>(

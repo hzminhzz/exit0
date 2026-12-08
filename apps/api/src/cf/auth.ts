@@ -106,14 +106,26 @@ export async function verifyWalletAuth(
   },
 ): Promise<boolean> {
   if (!isAddress(body.address)) return false;
-  if (!Array.isArray(body.signature) || body.signature.length !== 64) return false;
+  if (!Array.isArray(body.signature) || body.signature.length < 64) return false;
   const publicKeyBytes = new Uint8Array(getBase58Encoder().encode(body.address));
   if (publicKeyBytes.length !== 32) return false;
-  const sigBytes = new Uint8Array(body.signature);
+  const rawSigBytes = new Uint8Array(body.signature);
 
   if (body.mode === "message") {
     const expectedText = buildFallbackAuthMessage(issued, body.address);
     const expectedBytes = new TextEncoder().encode(expectedText);
+    let sigBytes: Uint8Array<ArrayBuffer>;
+    if (rawSigBytes.length === 64) {
+      sigBytes = rawSigBytes;
+    } else if (rawSigBytes.length === expectedBytes.length + 64) {
+      // MWA MobileWalletAdapterClient.signMessages returns signedPayloads = message_bytes || 64-byte signature
+      for (let i = 0; i < expectedBytes.length; i += 1) {
+        if (rawSigBytes[i] !== expectedBytes[i]) return false;
+      }
+      sigBytes = new Uint8Array(rawSigBytes.subarray(expectedBytes.length));
+    } else {
+      return false;
+    }
     const key = await crypto.subtle.importKey(
       "raw",
       publicKeyBytes,
@@ -124,6 +136,7 @@ export async function verifyWalletAuth(
     return crypto.subtle.verify({ name: "Ed25519" }, key, sigBytes, expectedBytes);
   }
 
+  if (rawSigBytes.length !== 64) return false;
   if (!Array.isArray(body.signedMessage) || body.signedMessage.length === 0) return false;
   return verifySignIn(
     { ...issued, address: body.address },
@@ -134,7 +147,7 @@ export async function verifyWalletAuth(
         features: [],
         publicKey: publicKeyBytes,
       },
-      signature: sigBytes,
+      signature: rawSigBytes,
       signedMessage: new Uint8Array(body.signedMessage),
     },
   );
@@ -228,6 +241,20 @@ export async function issueSiwsNonceNeon(
     },
   ]);
   return payload;
+}
+
+export async function peekSiwsNonceNeon(
+  db: NeonSqlClient,
+  nonce: string,
+): Promise<IssuedSiwsPayload | null> {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const res = await db.query<{ payload_json: string }>(
+    "SELECT payload_json FROM siws_nonces WHERE nonce = $1 AND expires_at > $2",
+    [nonce, nowSec],
+  );
+  const raw = res.rows[0]?.payload_json;
+  if (!raw) return null;
+  return JSON.parse(raw) as IssuedSiwsPayload;
 }
 
 export async function consumeSiwsNonceNeon(

@@ -40,168 +40,230 @@ function safeDecodeSegment(raw: string): string | null {
   }
 }
 
+const NATIVE_SOL_SENTINEL = "11111111111111111111111111111111";
+const WRAPPED_SOL_MINT = "So11111111111111111111111111111111111111112";
+
+const PRIVACY_POLICY_HTML = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Exit0 Privacy Policy</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; background: #090d16; color: #e2e8f0; max-width: 740px; margin: 0 auto; padding: 32px 20px; line-height: 1.6; }
+    h1, h2 { color: #f8fafc; }
+    a { color: #acf47d; }
+    .meta { color: #94a3b8; font-size: 0.9rem; }
+  </style>
+</head>
+<body>
+  <h1>Exit0 Privacy Policy</h1>
+  <p class="meta">Effective Date: December 8, 2026 &bull; Package: com.exit0.app</p>
+  <h2>1. Non-Custodial Architecture</h2>
+  <p>Exit0 is a non-custodial Solana Mobile wallet shield. Exit0 never requests, accesses, transmits, or stores seed phrases, private keys, or signing secrets. All wallet authentication (Sign-In With Solana) and emergency swap transactions are signed locally in your Solana Mobile wallet app.</p>
+  <h2>2. Data Processed to Operate the Shield</h2>
+  <ul>
+    <li><strong>Public Solana wallet address:</strong> Used to read public on-chain balances, verify Seeker Genesis Token (SGT) tier, resolve public <code>.skr</code> domains, and monitor token liquidity risks.</li>
+    <li><strong>Push notification token (optional):</strong> Stored solely to deliver critical threat alerts to your Android device when you grant notification permission.</li>
+    <li><strong>Camera access (optional):</strong> Used strictly on-device when you open the QR scanner to read Solana token or wallet QR codes; camera frames are never uploaded or recorded.</li>
+  </ul>
+  <h2>3. Third-Party Infrastructure</h2>
+  <p>Market data and token telemetry are retrieved server-side from the CoinGecko API (<em>Data by CoinGecko API</em>). Swap routing is quoted via Jupiter API and verified against Solana Mainnet RPC. Backend state is stored on Cloudflare Workers and Neon Postgres. Push delivery uses Expo / Firebase Cloud Messaging (FCM).</p>
+  <h2>4. Data Retention &amp; Deletion</h2>
+  <p>Session tokens expire automatically after 7 days. You may disconnect your wallet at any time inside the app to clear local session state. To request removal of stored push tokens or watch entries for a public wallet address, open an issue on the Exit0 GitHub repository.</p>
+  <h2>5. Contact</h2>
+  <p>Exit0 Security &amp; Support: <a href="https://exit0-8ceb0.web.app">https://exit0-8ceb0.web.app</a></p>
+</body>
+</html>`;
+
 async function handleStatelessScan(
   request: Request,
   url: URL,
   env: WorkerEnv,
 ): Promise<Response> {
-  const rawSegment = url.pathname.slice("/v1/scan/".length);
-  const rawAddr = safeDecodeSegment(rawSegment);
-  if (!rawAddr) {
-    return new Response(JSON.stringify({ error: "Invalid URL encoding" }), {
-      status: 400,
-      headers: { "content-type": "application/json; charset=utf-8" },
-    });
-  }
-  if (!isAddress(rawAddr)) {
-    return new Response(JSON.stringify({ error: "Invalid Solana base58 address" }), {
-      status: 400,
-      headers: { "content-type": "application/json; charset=utf-8" },
-    });
-  }
-  const apiKey = env.COINGECKO_API_KEY;
-  if (!apiKey) {
-    return new Response(JSON.stringify({ error: "Server missing COINGECKO_API_KEY" }), {
-      status: 503,
-      headers: { "content-type": "application/json; charset=utf-8" },
-    });
-  }
-
-  const rpcUrl = env.SOLANA_MAINNET_RPC_URL || "https://api.mainnet-beta.solana.com";
-  const cap = Number.parseInt(env.DAILY_CREDIT_CAP || "20000", 10) || 20000;
-  const typeHint = url.searchParams.get("type");
-
-  let resolvedMint = rawAddr;
-  let resolvedFromPool: string | null = null;
-  let info: Awaited<ReturnType<typeof fetchTokenInfo>> = null;
-  let multiMap: Awaited<ReturnType<typeof fetchTokensMulti>>;
-  let auditMap: Awaited<ReturnType<typeof inspectMintsBatch>>;
-  let holdersSeries: Awaited<ReturnType<typeof fetchTokenHoldersChart>> = [];
-
-  if (typeHint === "pool") {
-    const baseMint = await resolvePoolToBaseMint(apiKey, NOOP_SQL, cap, rawAddr).catch(() => null);
-    if (baseMint && isAddress(baseMint)) {
-      resolvedFromPool = rawAddr;
-      resolvedMint = baseMint;
+  try {
+    const rawSegment = url.pathname.slice("/v1/scan/".length);
+    const rawAddr = safeDecodeSegment(rawSegment);
+    if (!rawAddr) {
+      return new Response(JSON.stringify({ error: "Invalid URL encoding" }), {
+        status: 400,
+        headers: { "content-type": "application/json; charset=utf-8" },
+      });
     }
-    [info, multiMap, auditMap, holdersSeries] = await Promise.all([
-      fetchTokenInfo(apiKey, NOOP_SQL, cap, resolvedMint).catch(() => null),
-      fetchTokensMulti(apiKey, NOOP_SQL, cap, [resolvedMint]),
-      inspectMintsBatch(rpcUrl, [resolvedMint]),
-      fetchTokenHoldersChart(apiKey, NOOP_SQL, cap, resolvedMint, "7").catch(() => []),
-    ]);
-  } else {
-    [info, multiMap, auditMap, holdersSeries] = await Promise.all([
-      fetchTokenInfo(apiKey, NOOP_SQL, cap, rawAddr).catch(() => null),
-      fetchTokensMulti(apiKey, NOOP_SQL, cap, [rawAddr]),
-      inspectMintsBatch(rpcUrl, [rawAddr]),
-      fetchTokenHoldersChart(apiKey, NOOP_SQL, cap, rawAddr, "7").catch(() => []),
-    ]);
-    if (!info && !multiMap.get(rawAddr)) {
+    if (!isAddress(rawAddr)) {
+      return new Response(JSON.stringify({ error: "Invalid Solana base58 address" }), {
+        status: 400,
+        headers: { "content-type": "application/json; charset=utf-8" },
+      });
+    }
+    const apiKey = env.COINGECKO_API_KEY;
+    if (!apiKey) {
+      return new Response(JSON.stringify({ error: "Server missing COINGECKO_API_KEY" }), {
+        status: 503,
+        headers: { "content-type": "application/json; charset=utf-8" },
+      });
+    }
+
+    const rpcUrl = env.SOLANA_MAINNET_RPC_URL || "https://api.mainnet-beta.solana.com";
+    const cap = Number.parseInt(env.DAILY_CREDIT_CAP || "20000", 10) || 20000;
+    const typeHint = url.searchParams.get("type");
+    const isNativeSol = rawAddr === NATIVE_SOL_SENTINEL;
+    const queryAddr = isNativeSol ? WRAPPED_SOL_MINT : rawAddr;
+
+    let resolvedMint = rawAddr;
+    let resolvedFromPool: string | null = null;
+    let info: Awaited<ReturnType<typeof fetchTokenInfo>> = null;
+    let multiMap: Awaited<ReturnType<typeof fetchTokensMulti>>;
+    let auditMap: Awaited<ReturnType<typeof inspectMintsBatch>>;
+    let holdersSeries: Awaited<ReturnType<typeof fetchTokenHoldersChart>> = [];
+
+    if (typeHint === "pool" && !isNativeSol) {
       const baseMint = await resolvePoolToBaseMint(apiKey, NOOP_SQL, cap, rawAddr).catch(() => null);
       if (baseMint && isAddress(baseMint)) {
         resolvedFromPool = rawAddr;
         resolvedMint = baseMint;
-        [info, multiMap, auditMap, holdersSeries] = await Promise.all([
-          fetchTokenInfo(apiKey, NOOP_SQL, cap, resolvedMint).catch(() => null),
-          fetchTokensMulti(apiKey, NOOP_SQL, cap, [resolvedMint]),
-          inspectMintsBatch(rpcUrl, [resolvedMint]),
-          fetchTokenHoldersChart(apiKey, NOOP_SQL, cap, resolvedMint, "7").catch(() => []),
-        ]);
+      }
+      [info, multiMap, auditMap, holdersSeries] = await Promise.all([
+        fetchTokenInfo(apiKey, NOOP_SQL, cap, resolvedMint).catch(() => null),
+        fetchTokensMulti(apiKey, NOOP_SQL, cap, [resolvedMint]).catch(() => new Map()),
+        inspectMintsBatch(rpcUrl, [resolvedMint]).catch(() => new Map()),
+        fetchTokenHoldersChart(apiKey, NOOP_SQL, cap, resolvedMint, "7").catch(() => []),
+      ]);
+    } else {
+      [info, multiMap, auditMap, holdersSeries] = await Promise.all([
+        fetchTokenInfo(apiKey, NOOP_SQL, cap, queryAddr).catch(() => null),
+        fetchTokensMulti(apiKey, NOOP_SQL, cap, [queryAddr]).catch(() => new Map()),
+        isNativeSol ? Promise.resolve(new Map()) : inspectMintsBatch(rpcUrl, [rawAddr]).catch(() => new Map()),
+        fetchTokenHoldersChart(apiKey, NOOP_SQL, cap, queryAddr, "7").catch(() => []),
+      ]);
+      if (!isNativeSol && !info && !multiMap.get(rawAddr)) {
+        const baseMint = await resolvePoolToBaseMint(apiKey, NOOP_SQL, cap, rawAddr).catch(() => null);
+        if (baseMint && isAddress(baseMint)) {
+          resolvedFromPool = rawAddr;
+          resolvedMint = baseMint;
+          [info, multiMap, auditMap, holdersSeries] = await Promise.all([
+            fetchTokenInfo(apiKey, NOOP_SQL, cap, resolvedMint).catch(() => null),
+            fetchTokensMulti(apiKey, NOOP_SQL, cap, [resolvedMint]).catch(() => new Map()),
+            inspectMintsBatch(rpcUrl, [resolvedMint]).catch(() => new Map()),
+            fetchTokenHoldersChart(apiKey, NOOP_SQL, cap, resolvedMint, "7").catch(() => []),
+          ]);
+        }
       }
     }
-  }
 
-  const multi = multiMap.get(resolvedMint);
-  const audit = auditMap.get(resolvedMint) ?? null;
-  const holderStats = analyzeHoldersSeries(holdersSeries);
-  const isFreshOrUnverified =
-    (info?.coingeckoCoinId ?? multi?.coingeckoCoinId ?? null) === null ||
-    (info?.gtScoreCreation !== null && info?.gtScoreCreation !== undefined && info.gtScoreCreation < 50);
-  const shouldInspectTape =
-    isFreshOrUnverified &&
-    ((holderStats.frozenDelta4 !== null && holderStats.frozenDelta4 <= 2) ||
-      (holderStats.holderDrawdownPct !== null && holderStats.holderDrawdownPct <= -20) ||
-      info?.gtScoreCreation === 0);
+    const multi = multiMap.get(isNativeSol ? WRAPPED_SOL_MINT : resolvedMint);
+    const audit = auditMap.get(resolvedMint) ?? null;
+    const holderStats = analyzeHoldersSeries(holdersSeries);
+    const isFreshOrUnverified =
+      (info?.coingeckoCoinId ?? multi?.coingeckoCoinId ?? null) === null ||
+      (info?.gtScoreCreation !== null && info?.gtScoreCreation !== undefined && info.gtScoreCreation < 50);
+    const shouldInspectTape =
+      !isNativeSol &&
+      isFreshOrUnverified &&
+      ((holderStats.frozenDelta4 !== null && holderStats.frozenDelta4 <= 2) ||
+        (holderStats.holderDrawdownPct !== null && holderStats.holderDrawdownPct <= -20) ||
+        info?.gtScoreCreation === 0);
 
-  let rawTradeVolumesUsd: number[] = [];
-  if (shouldInspectTape) {
-    const trades = await fetchTokenTrades(apiKey, NOOP_SQL, cap, resolvedMint, 1500).catch(() => []);
-    rawTradeVolumesUsd = trades.map((t) => t.volumeInUsd);
-  }
-  const tapeStats = analyzeTradeTapeBotSignals(rawTradeVolumesUsd);
+    let rawTradeVolumesUsd: number[] = [];
+    if (shouldInspectTape) {
+      const trades = await fetchTokenTrades(apiKey, NOOP_SQL, cap, resolvedMint, 1500).catch(() => []);
+      rawTradeVolumesUsd = trades.map((t) => t.volumeInUsd);
+    }
+    const tapeStats = analyzeTradeTapeBotSignals(rawTradeVolumesUsd);
 
-  const evalRes = evaluateThreat({
-    mint: resolvedMint,
-    mintAudit: audit,
-    coingeckoCoinId: info?.coingeckoCoinId ?? multi?.coingeckoCoinId ?? null,
-    gtScore: info?.gtScore ?? null,
-    gtScoreCreation: info?.gtScoreCreation ?? null,
-    primaryPoolReserveUsd: multi?.primaryPoolReserveUsd ?? 0,
-    peakPrimaryReserve15mUsd: multi?.primaryPoolReserveUsd ?? 0,
-    totalReserveUsd: multi?.totalReserveUsd ?? 0,
-    peakTotalReserve15mUsd: multi?.totalReserveUsd ?? 0,
-    priceUsd: multi?.priceUsd ?? 0,
-    priceChangeM5Pct: multi?.priceChangeM5 ?? 0,
-    priceChangeM15Pct: multi?.priceChangeM15 ?? 0,
-    priceChange24hPct: multi?.priceChangeH24 ?? 0,
-    h24VolumeUsd: multi?.h24VolumeUsd ?? 0,
-    m5Buys: multi?.m5Buys ?? 0,
-    m5Sells: multi?.m5Sells ?? 0,
-    m5VolumeUsd: multi?.m5VolumeUsd ?? 0,
-    top10HolderPct: info?.top10Pct ?? null,
-    holdersSeries,
-    rawTradeVolumesUsd,
-  });
-
-  const scanPayload = {
-    mint: resolvedMint,
-    resolvedFromPool,
-    name: info?.name ?? multi?.name ?? "Unknown Token",
-    symbol: info?.symbol ?? multi?.symbol ?? resolvedMint.slice(0, 6),
-    imageUrl: info?.imageUrl ?? multi?.imageUrl ?? null,
-    verdict: evalRes.severity,
-    trigger: evalRes.trigger,
-    score: evalRes.score,
-    exempt: evalRes.exempt,
-    reasons: evalRes.reasons,
-    coingecko: {
-      coingeckoCoinId: info?.coingeckoCoinId ?? multi?.coingeckoCoinId ?? null,
+    const evalRes = evaluateThreat({
+      mint: resolvedMint,
+      mintAudit: audit,
+      coingeckoCoinId: info?.coingeckoCoinId ?? multi?.coingeckoCoinId ?? (isNativeSol ? "solana" : null),
       gtScore: info?.gtScore ?? null,
       gtScoreCreation: info?.gtScoreCreation ?? null,
-      holdersCount: info?.holdersCount ?? holderStats.currentHolders ?? null,
-      holderDrawdownPct:
-        holderStats.holderDrawdownPct !== null
-          ? Math.round(holderStats.holderDrawdownPct * 10) / 10
-          : null,
-      frozenSybilHolders:
-        isFreshOrUnverified &&
-        holderStats.frozenDelta4 !== null &&
-        holderStats.frozenDelta4 <= 2 &&
-        (holderStats.currentHolders ?? 0) >= 500 &&
-        (multi?.h24VolumeUsd ?? 0) >= 100_000,
-      tradeDustPct: tapeStats.tradeCount > 0 ? Math.round(tapeStats.dustPct * 10) / 10 : null,
-      clipBotDetected: tapeStats.clipBot,
-      top10HolderPct: info?.top10Pct ?? null,
+      primaryPoolReserveUsd: multi?.primaryPoolReserveUsd ?? 0,
+      peakPrimaryReserve15mUsd: multi?.primaryPoolReserveUsd ?? 0,
+      totalReserveUsd: multi?.totalReserveUsd ?? 0,
+      peakTotalReserve15mUsd: multi?.totalReserveUsd ?? 0,
       priceUsd: multi?.priceUsd ?? 0,
       priceChangeM5Pct: multi?.priceChangeM5 ?? 0,
       priceChangeM15Pct: multi?.priceChangeM15 ?? 0,
       priceChange24hPct: multi?.priceChangeH24 ?? 0,
       h24VolumeUsd: multi?.h24VolumeUsd ?? 0,
-      primaryPoolAddress: multi?.topPoolAddress ?? null,
-      primaryPoolReserveUsd: multi?.primaryPoolReserveUsd ?? 0,
-      totalReserveUsd: multi?.totalReserveUsd ?? 0,
-    },
-    token2022Audit: audit,
-    attribution: ATTRIBUTION,
-    disclaimer: RISK_DISCLAIMER,
-  };
+      m5Buys: multi?.m5Buys ?? 0,
+      m5Sells: multi?.m5Sells ?? 0,
+      m5VolumeUsd: multi?.m5VolumeUsd ?? 0,
+      top10HolderPct: info?.top10Pct ?? null,
+      holdersSeries,
+      rawTradeVolumesUsd,
+    });
 
-  void request;
-  return new Response(JSON.stringify(scanPayload), {
-    status: 200,
-    headers: { "content-type": "application/json; charset=utf-8" },
-  });
+    const compactHoldersSeries =
+      holdersSeries.length > 28
+        ? holdersSeries.filter(
+            (_, idx) => idx === 0 || idx === holdersSeries.length - 1 || idx % Math.ceil(holdersSeries.length / 26) === 0,
+          )
+        : holdersSeries;
+
+    const scanPayload = {
+      mint: resolvedMint,
+      resolvedFromPool,
+      name: isNativeSol ? "Solana" : (info?.name ?? multi?.name ?? "Unknown Token"),
+      symbol: isNativeSol ? "SOL" : (info?.symbol ?? multi?.symbol ?? resolvedMint.slice(0, 6)),
+      imageUrl: info?.imageUrl ?? multi?.imageUrl ?? null,
+      verdict: evalRes.severity,
+      trigger: evalRes.trigger,
+      score: evalRes.score,
+      exempt: evalRes.exempt,
+      reasons: evalRes.reasons,
+      coingecko: {
+        coingeckoCoinId: info?.coingeckoCoinId ?? multi?.coingeckoCoinId ?? (isNativeSol ? "solana" : null),
+        gtScore: info?.gtScore ?? null,
+        gtScoreCreation: info?.gtScoreCreation ?? null,
+        holdersCount: info?.holdersCount ?? holderStats.currentHolders ?? null,
+        holderDrawdownPct:
+          holderStats.holderDrawdownPct !== null
+            ? Math.round(holderStats.holderDrawdownPct * 10) / 10
+            : null,
+        frozenSybilHolders:
+          !isNativeSol &&
+          isFreshOrUnverified &&
+          holderStats.frozenDelta4 !== null &&
+          holderStats.frozenDelta4 <= 2 &&
+          (holderStats.currentHolders ?? 0) >= 500 &&
+          (multi?.h24VolumeUsd ?? 0) >= 100_000,
+        tradeDustPct: tapeStats.tradeCount > 0 ? Math.round(tapeStats.dustPct * 10) / 10 : null,
+        clipBotDetected: tapeStats.clipBot,
+        top10HolderPct: info?.top10Pct ?? null,
+        priceUsd: multi?.priceUsd ?? 0,
+        priceChangeM5Pct: multi?.priceChangeM5 ?? 0,
+        priceChangeM15Pct: multi?.priceChangeM15 ?? 0,
+        priceChange24hPct: multi?.priceChangeH24 ?? 0,
+        h24VolumeUsd: multi?.h24VolumeUsd ?? 0,
+        m5Buys: multi?.m5Buys ?? 0,
+        m5Sells: multi?.m5Sells ?? 0,
+        m5VolumeUsd: multi?.m5VolumeUsd ?? 0,
+        holdersSeries: compactHoldersSeries,
+        primaryPoolAddress: multi?.topPoolAddress ?? null,
+        primaryPoolReserveUsd: multi?.primaryPoolReserveUsd ?? 0,
+        totalReserveUsd: multi?.totalReserveUsd ?? 0,
+      },
+      token2022Audit: audit,
+      attribution: ATTRIBUTION,
+      disclaimer: RISK_DISCLAIMER,
+    };
+
+    void request;
+    return new Response(JSON.stringify(scanPayload), {
+      status: 200,
+      headers: { "content-type": "application/json; charset=utf-8" },
+    });
+  } catch (err) {
+    console.error("handleStatelessScan error:", err instanceof Error ? err.message : String(err));
+    return new Response(
+      JSON.stringify({ error: "Upstream market telemetry temporarily unavailable — retry shortly" }),
+      {
+        status: 502,
+        headers: { "content-type": "application/json; charset=utf-8" },
+      },
+    );
+  }
 }
 
 const FAVICON_BYTES = decodeFaviconBytes();
@@ -218,7 +280,6 @@ const ASSETLINKS_BYTES = new TextEncoder().encode(
         package_name: "com.exit0.app",
         sha256_cert_fingerprints: [
           "98:46:7E:C9:02:E0:60:08:B9:4A:14:48:25:17:E9:33:EC:96:52:95:74:62:53:16:F3:F0:5C:21:B0:D1:DB:E8",
-          "FA:C6:17:45:DC:09:03:78:6F:B9:ED:E6:2A:96:2B:39:9F:73:48:F0:BB:6F:89:9B:83:32:66:75:91:03:3B:9C",
         ],
       },
     },
@@ -258,6 +319,19 @@ export default {
         }),
         corsOrigin,
       );
+    }
+
+    if (url.pathname === "/privacy" && (request.method === "GET" || request.method === "HEAD")) {
+      return new Response(request.method === "HEAD" ? null : PRIVACY_POLICY_HTML, {
+        status: 200,
+        headers: {
+          "content-type": "text/html; charset=utf-8",
+          "cache-control": "public, max-age=3600",
+          "x-content-type-options": "nosniff",
+          "x-frame-options": "DENY",
+          "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none';",
+        },
+      });
     }
 
     if (
@@ -331,7 +405,9 @@ export default {
     if (!env.NEON_DATABASE_URL) return;
     const db = createNeonSqlClient(env.NEON_DATABASE_URL);
     ctx.waitUntil(
-      runNeonCronTick(db, env).catch(() => undefined),
+      runNeonCronTick(db, env).catch((err) => {
+        console.error("runNeonCronTick failed:", err instanceof Error ? err.message : String(err));
+      }),
     );
   },
 } satisfies ExportedHandler<WorkerEnv>;

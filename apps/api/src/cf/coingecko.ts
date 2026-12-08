@@ -47,7 +47,7 @@ async function cgGetJson<T>(
   cap: number,
   path: string,
   creditCost = 1,
-  timeoutMs?: number,
+  timeoutMs = 8000,
 ): Promise<{ status: number; data: T | null }> {
   if (!canSpendCredits(sql, cap, creditCost)) {
     throw new Error(`CoinGecko daily credit cap (${cap}) reached`);
@@ -405,30 +405,6 @@ export async function fetchTokenInfo(
     freezeAuthority: a.freeze_authority ?? null,
     isNsfw: Boolean(a.is_nsfw),
   };
-}
-
-export async function fetchTopHolders(
-  apiKey: string,
-  sql: SqlLike,
-  cap: number,
-  mint: string,
-): Promise<ReadonlyArray<{ readonly address: string; readonly percentage: number }>> {
-  const { status, data } = await cgGetJson<{
-    data?: {
-      attributes?: {
-        holders?: Array<{ address?: string; percentage?: string | number }>;
-      };
-    };
-  }>(
-    apiKey,
-    sql,
-    cap,
-    `/onchain/networks/solana/tokens/${encodeURIComponent(mint)}/top_holders?holders=40`,
-  );
-  if (status === 404 || !data?.data?.attributes?.holders) return [];
-  return data.data.attributes.holders
-    .filter((h): h is { address: string; percentage?: string | number } => Boolean(h.address))
-    .map((h) => ({ address: h.address, percentage: toNum(h.percentage) }));
 }
 
 export interface HolderChartPoint {

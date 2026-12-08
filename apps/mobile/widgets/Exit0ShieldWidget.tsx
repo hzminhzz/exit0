@@ -1,14 +1,8 @@
 import React from 'react'
 import { FlexWidget, TextWidget } from 'react-native-android-widget'
+import { buildWidgetEjectUri, type Exit0WidgetData } from './widget-uri'
 
-export interface Exit0WidgetData {
-  status: 'GREEN' | 'AMBER' | 'RED' | 'EJECTING' | 'EJECTED'
-  pnl24hUsd: string
-  riskiestSymbol: string
-  riskiestMint?: string
-  riskiestDetail: string
-  updatedLabel: string
-}
+export { buildWidgetEjectUri, type Exit0WidgetData }
 
 const STATUS_BG: Record<Exit0WidgetData['status'], `#${string}`> = {
   GREEN: '#064E3B',
@@ -30,18 +24,34 @@ export function Exit0ShieldWidget({
   status = 'GREEN',
   pnl24hUsd = '+$0.00 (24h)',
   riskiestSymbol = 'SOL',
+  riskiestRawSymbol,
   riskiestMint,
+  riskiestStatus,
+  riskiestIsDrill,
+  riskiestIsSimulated,
+  riskiestSimMode,
   riskiestDetail = 'Monitoring active',
   updatedLabel = 'Data by CoinGecko API',
 }: Partial<Exit0WidgetData>) {
   const shouldOpenEject = Boolean(riskiestMint) && (status === 'AMBER' || status === 'RED' || status === 'EJECTING')
+  const ejectUri = shouldOpenEject
+    ? buildWidgetEjectUri({
+        status,
+        riskiestSymbol,
+        riskiestRawSymbol,
+        riskiestMint,
+        riskiestStatus,
+        riskiestIsDrill,
+        riskiestIsSimulated,
+        riskiestSimMode,
+        riskiestDetail,
+      })
+    : undefined
 
   return (
     <FlexWidget
-      clickAction={shouldOpenEject ? 'OPEN_URI' : 'OPEN_APP'}
-      clickActionData={
-        shouldOpenEject && riskiestMint ? { uri: `exit0://eject/${encodeURIComponent(riskiestMint)}` } : undefined
-      }
+      clickAction={ejectUri ? 'OPEN_URI' : 'OPEN_APP'}
+      clickActionData={ejectUri ? { uri: ejectUri } : undefined}
       style={{
         height: 'match_parent',
         width: 'match_parent',

@@ -22,6 +22,7 @@ import {
   consumeSiwsNonceNeon,
   createSessionNeon,
   issueSiwsNonceNeon,
+  peekSiwsNonceNeon,
   verifyWalletAuth,
   type SessionRecord,
 } from "./auth.ts";
@@ -60,7 +61,10 @@ import {
   fetchWalletSgtMints,
   getWalletTokenBalanceRaw,
   inspectMintsBatch,
+  normalizeSkrDomainInput,
   reconcileUncertainEject,
+  resolveSkrAddressReverse,
+  resolveSkrDomainForward,
   simulateUnsignedSwap,
 } from "./solana.ts";
 export type PortfolioMode = "live" | "synthetic" | "shadow";
@@ -287,6 +291,13 @@ class NeonCreditBuffer {
 
 // Per-isolate nonce IP rate limiter (best-effort burst guard)
 const isolateNonceHits = new Map<string, { windowStart: number; count: number }>();
+const isolateSkrHits = new Map<string, { windowStart: number; count: number }>();
+const skrReverseCache = new Map<
+  string,
+  { readonly expiresAt: number; readonly value: { readonly domain: string; readonly isPrimary: boolean } | null }
+>();
+// Forward cache stores negative misses only (never caches resolved addresses per seeker-domains contract)
+const skrForwardMissCache = new Map<string, number>();
 
 function checkNonceRateLimit(request: Request): boolean {
   const ip = request.headers.get("cf-connecting-ip") || "local";
@@ -297,6 +308,19 @@ function checkNonceRateLimit(request: Request): boolean {
     return true;
   }
   if (cur.count >= 20) return false;
+  cur.count += 1;
+  return true;
+}
+
+function checkSkrRateLimit(request: Request): boolean {
+  const ip = request.headers.get("cf-connecting-ip") || "local";
+  const now = Date.now();
+  const cur = isolateSkrHits.get(ip);
+  if (!cur || now - cur.windowStart > 60_000) {
+    isolateSkrHits.set(ip, { windowStart: now, count: 1 });
+    return true;
+  }
+  if (cur.count >= 30) return false;
   cur.count += 1;
   return true;
 }
@@ -489,7 +513,12 @@ async function rebuildWalletSummaryNeon(
   readonly pnl24hUsd: string;
   readonly totalValueUsd: number;
   readonly riskiestSymbol: string;
+  readonly riskiestRawSymbol: string | null;
   readonly riskiestMint: string | null;
+  readonly riskiestStatus: Shield["status"];
+  readonly riskiestIsDrill: boolean;
+  readonly riskiestIsSimulated: boolean;
+  readonly riskiestSimMode: "synthetic" | "shadow" | null;
   readonly riskiestDetail: string;
   readonly updatedLabel: string;
   readonly updatedAt: number;
@@ -541,7 +570,11 @@ async function rebuildWalletSummaryNeon(
   let worstAlarm: AlarmState = "Silent";
   let worstRank = 0;
   let riskiestSymbol = isSim ? `${simTag} Portfolio` : "SOL";
+  let riskiestRawSymbol: string | null = null;
   let riskiestMint: string | null = null;
+  let riskiestIsDrill = false;
+  let riskiestIsSimulated = isSim;
+  let riskiestSimMode: "synthetic" | "shadow" | null = isSim ? portfolioMode : null;
   let riskiestDetail = isSim
     ? `${portfolioMode === "synthetic" ? "Synthetic demo" : "Shadow mirror"} — live CoinGecko prices`
     : "Monitoring active";
@@ -559,12 +592,16 @@ async function rebuildWalletSummaryNeon(
       const isDrillPos = pos.wallet.startsWith("drill:");
       const h = holdingMap.get(pos.mint);
       const baseSym = h?.symbol ?? h?.tel_symbol ?? pos.mint.slice(0, 6);
+      riskiestRawSymbol = isDrillPos ? (h?.tel_symbol ?? h?.symbol ?? "BONK") : baseSym;
       riskiestSymbol = isDrillPos
-        ? `[DRILL] ${h?.tel_symbol ?? h?.symbol ?? "BONK"}`
+        ? `[DRILL] ${riskiestRawSymbol}`
         : isSim
           ? `${simTag} ${baseSym}`
           : baseSym;
       riskiestMint = pos.mint;
+      riskiestIsDrill = isDrillPos;
+      riskiestIsSimulated = isDrillPos || isSim;
+      riskiestSimMode = isDrillPos ? null : isSim ? portfolioMode : null;
       const reasons = h?.reasons_json ? (JSON.parse(h.reasons_json) as string[]) : [];
       riskiestDetail = isDrillPos
         ? "Simulated Fire Drill — tap to Slide-to-Eject"
@@ -584,7 +621,12 @@ async function rebuildWalletSummaryNeon(
     pnl24hUsd: formatPnlLabel(delta24hUsd),
     totalValueUsd: Number(totalValueUsd.toFixed(2)),
     riskiestSymbol,
+    riskiestRawSymbol,
     riskiestMint,
+    riskiestStatus: worstStatus,
+    riskiestIsDrill,
+    riskiestIsSimulated,
+    riskiestSimMode,
     riskiestDetail,
     updatedLabel: ATTRIBUTION,
     updatedAt: nowSec,
@@ -1099,11 +1141,22 @@ export async function runNeonCronTick(
       );
       const telMap = new Map(telRes.rows.map((r) => [r.mint, r]));
       const stmts: SqlStatement[] = [];
+      const holdersOrderedMints = [...mints].sort(
+        (a, b) => asInt(telMap.get(a)?.holders_checked_at, 0) - asInt(telMap.get(b)?.holders_checked_at, 0),
+      );
+      const holdersBudgetMints = new Set(holdersOrderedMints.slice(0, 5));
+      const escalatedMints: Array<{
+        readonly mint: string;
+        readonly severity: "Amber" | "Red";
+        readonly trigger: ReturnType<typeof evaluateThreat>["trigger"];
+        readonly reason: string;
+      }> = [];
 
       for (const mint of mints) {
         const prev = telMap.get(mint);
         const audit = audits.get(mint);
         const m = multi.get(mint);
+        const prevSnapshotHash = prev?.snapshot_hash ?? null;
 
         if (audit) {
           stmts.push({
@@ -1113,6 +1166,15 @@ export async function runNeonCronTick(
             params: [JSON.stringify(audit), audit.snapshotHash, nowSec, mint],
           });
         }
+
+        let holderDdPct: number | null = null;
+        let holderPeakCount: number | null = null;
+        let confirmedSybil = false;
+        let rollingPeakPrimary = m?.primaryPoolReserveUsd ?? 0;
+        let rollingPeakTotal = m?.totalReserveUsd ?? 0;
+        let rollingPeak5m = m?.priceUsd ?? 0;
+        let rollingPeak15m = m?.priceUsd ?? 0;
+
         if (m) {
           const rolling = updateRollingWindowSamples(
             parseRollingSamples(prev?.price_samples_json),
@@ -1121,6 +1183,10 @@ export async function runNeonCronTick(
             m.primaryPoolReserveUsd,
             m.totalReserveUsd,
           );
+          rollingPeakPrimary = rolling.peakPrimaryReserve15mUsd;
+          rollingPeakTotal = rolling.peakTotalReserve15mUsd;
+          rollingPeak5m = rolling.peakPrice5mUsd;
+          rollingPeak15m = rolling.peakPrice15mUsd;
           stmts.push({
             query: `UPDATE token_telemetry
                     SET pool_address = COALESCE($1, pool_address),
@@ -1147,9 +1213,9 @@ export async function runNeonCronTick(
             ],
           });
 
-          // Stage 1 holders_chart check (at most 5 mints per cron tick to stay well under subrequest cap)
+          // Stage 1 holders_chart check (oldest-first, max 5 mints per cron tick)
           const staleHolders = nowSec - asInt(prev?.holders_checked_at, 0) >= 900;
-          if (apiKey && staleHolders && mints.indexOf(mint) < 5) {
+          if (apiKey && staleHolders && holdersBudgetMints.has(mint)) {
             const series = await fetchTokenHoldersChart(
               apiKey,
               creditBuf.sqlLike,
@@ -1158,6 +1224,8 @@ export async function runNeonCronTick(
               "7",
             ).catch(() => []);
             const hStats = analyzeHoldersSeries(series);
+            holderDdPct = hStats.holderDrawdownPct;
+            holderPeakCount = hStats.peakHolders;
             const cre = asNullableNum(prev?.gt_score_creation);
             const isFresh = cre === null || cre < 50;
             const looksFrozen =
@@ -1166,7 +1234,6 @@ export async function runNeonCronTick(
               hStats.frozenDelta4 <= 2 &&
               (hStats.currentHolders ?? 0) >= 500 &&
               m.h24VolumeUsd >= 100_000;
-            let confirmedSybil = false;
             if (looksFrozen) {
               const trades = await fetchTokenTrades(
                 apiKey,
@@ -1192,12 +1259,99 @@ export async function runNeonCronTick(
             });
           }
         }
+
+        // Immediately evaluate live Token-2022 mutations or Stage 1 findings without waiting 15m
+        const auditMutated = Boolean(prevSnapshotHash && audit && prevSnapshotHash !== audit.snapshotHash);
+        if (auditMutated || confirmedSybil || (holderDdPct !== null && holderDdPct <= -20)) {
+          const step2Eval = evaluateThreat({
+            mint,
+            mintAudit: audit ?? null,
+            previousSnapshotHash: prevSnapshotHash,
+            coingeckoCoinId: m?.coingeckoCoinId ?? prev?.coingecko_coin_id ?? null,
+            gtScore: asNullableNum(prev?.gt_score),
+            gtScoreCreation: asNullableNum(prev?.gt_score_creation),
+            primaryPoolReserveUsd: m?.primaryPoolReserveUsd ?? 0,
+            peakPrimaryReserve15mUsd: rollingPeakPrimary,
+            totalReserveUsd: m?.totalReserveUsd ?? 0,
+            peakTotalReserve15mUsd: rollingPeakTotal,
+            priceUsd: m?.priceUsd ?? 0,
+            peakPrice5mUsd: rollingPeak5m,
+            peakPrice15mUsd: rollingPeak15m,
+            priceChangeM5Pct: m?.priceChangeM5 ?? 0,
+            priceChangeM15Pct: m?.priceChangeM15 ?? 0,
+            priceChange24hPct: m?.priceChangeH24 ?? 0,
+            h24VolumeUsd: m?.h24VolumeUsd ?? 0,
+            holderDrawdownPct: holderDdPct,
+            holderPeakCount,
+            frozenSybilHolders: confirmedSybil,
+          });
+          if (
+            (step2Eval.severity === "Red" || step2Eval.severity === "Amber") &&
+            step2Eval.trigger !== "NoTrigger"
+          ) {
+            stmts.push({
+              query: "UPDATE token_telemetry SET reasons_json = $1, clean_ticks = 0, updated_at = $2 WHERE mint = $3",
+              params: [JSON.stringify(step2Eval.reasons), nowSec, mint],
+            });
+            escalatedMints.push({
+              mint,
+              severity: step2Eval.severity,
+              trigger: step2Eval.trigger,
+              reason: step2Eval.reasons[0] ?? `Critical ${step2Eval.trigger} detected`,
+            });
+          }
+        }
       }
 
       const creditStmt = creditBuf.flushStatement();
       if (creditStmt) stmts.push(creditStmt);
       if (stmts.length > 0) await db.transaction(stmts);
       totalCredits += creditBuf.spentDelta;
+
+      if (escalatedMints.length > 0) {
+        const escPlaceholders = escalatedMints.map((_, i) => `$${i + 1}`).join(", ");
+        const holdersRes = await db.query<{ wallet: string; mint: string; symbol: string }>(
+          `SELECT wallet, mint, symbol FROM wallet_holdings
+           WHERE is_exempt = 0 AND balance_ui > 0 AND mint IN (${escPlaceholders})`,
+          escalatedMints.map((e) => e.mint),
+        );
+        const escWallets = Array.from(new Set(holdersRes.rows.map((r) => r.wallet)));
+        if (escWallets.length > 0) {
+          const escRegistry = await hydrateRegistryForWallets(db, escWallets);
+          const monitor = authenticateMonitor();
+          const escByMint = new Map(escalatedMints.map((e) => [e.mint, e]));
+          const escStmts: SqlStatement[] = [];
+          const escPushes: Array<() => Promise<void>> = [];
+          for (const row of holdersRes.rows) {
+            const ev = escByMint.get(row.mint);
+            if (!ev) continue;
+            const action =
+              ev.severity === "Red"
+                ? ({ type: "escalateRed", trigger: ev.trigger, now: nowSec } as const)
+                : ({ type: "warn", trigger: ev.trigger, now: nowSec } as const);
+            const next = await Effect.runPromise(
+              escRegistry.send(row.wallet, row.mint, action, monitor).pipe(Effect.option),
+            );
+            if (next._tag === "Some") {
+              escStmts.push(persistPositionStatement(next.value));
+              escPushes.push(() =>
+                dispatchPushAlertNeon(db, row.wallet, {
+                  mint: row.mint,
+                  symbol: row.symbol || row.mint.slice(0, 6),
+                  status: next.value.shield.status,
+                  alarm: next.value.shield.alarm,
+                  reason: ev.reason,
+                }),
+              );
+            }
+          }
+          if (escStmts.length > 0) await db.transaction(escStmts);
+          await Promise.all(escPushes.map((fn) => fn()));
+          for (const w of new Set(escWallets.map((x) => x.replace(/^sim:/, "")))) {
+            await rebuildWalletSummaryNeon(db, w, escRegistry);
+          }
+        }
+      }
     }
 
     // 3. Reconcile inflight mainnet ejects + expire stale quotes
@@ -1374,7 +1528,6 @@ export async function handleNeonApiRequest(
         runtime: "cloudflare-workers-neon",
         postgresReady,
         sqliteReady: postgresReady,
-        neonHost: db.host,
         publicApiOrigin: env.PUBLIC_API_ORIGIN,
         attribution: ATTRIBUTION,
         disclaimer: RISK_DISCLAIMER,
@@ -1395,6 +1548,7 @@ export async function handleNeonApiRequest(
           effect: true,
           solanaKit: isAddress(SAFE_HARBOR_MINTS.Usdc) && usdcKeyBytes.length === 32,
           skrGenesisToken: typeof fetchWalletSgtMints === "function",
+          skrDomain: typeof resolveSkrDomainForward === "function",
           walletStandardUtil: typeof verifyWalletAuth === "function",
         },
       });
@@ -1430,11 +1584,11 @@ export async function handleNeonApiRequest(
       if (!body?.address || !body.nonce || !Array.isArray(body.signature)) {
         return jsonRes({ error: "Missing address, nonce, or signature" }, 400);
       }
-      const issued = await consumeSiwsNonceNeon(db, body.nonce);
-      if (!issued) {
+      const peeked = await peekSiwsNonceNeon(db, body.nonce);
+      if (!peeked) {
         return jsonRes({ error: "Invalid, expired, or already-used nonce" }, 401);
       }
-      const valid = await verifyWalletAuth(issued, {
+      const valid = await verifyWalletAuth(peeked, {
         address: body.address,
         mode: body.mode,
         signature: body.signature,
@@ -1443,18 +1597,20 @@ export async function handleNeonApiRequest(
       if (!valid) {
         return jsonRes({ error: "Invalid wallet signature" }, 401);
       }
+      // Atomically consume nonce only after signature verification succeeds (prevents replay & avoids premature burn)
+      const consumed = await consumeSiwsNonceNeon(db, body.nonce);
+      if (!consumed) {
+        return jsonRes({ error: "Invalid, expired, or already-used nonce" }, 401);
+      }
 
       let sgtMints: ReadonlyArray<string> = [];
+      let sgtCheckDegraded = false;
       try {
         sgtMints = await fetchWalletSgtMints(rpcUrl, body.address);
       } catch (err) {
-        return jsonRes(
-          {
-            error: "Solana Mainnet RPC unavailable during SGT check",
-            detail: err instanceof Error ? err.message : String(err),
-          },
-          503,
-        );
+        // Degrade gracefully on transient RPC 429/outage instead of blocking wallet login
+        sgtCheckDegraded = true;
+        console.warn("SGT RPC check degraded:", err instanceof Error ? err.message : String(err));
       }
 
       const allowlisted = getDevAllowlist(env).has(body.address);
@@ -1475,9 +1631,96 @@ export async function handleNeonApiRequest(
         wallet: body.address,
         seekerVerified,
         sgtMints,
+        sgtCheckDegraded,
         watchCap,
         attribution: ATTRIBUTION,
       });
+    }
+
+    if (method === "POST" && path === "/v1/skr/resolve-domain") {
+      if (!checkSkrRateLimit(request)) {
+        return jsonRes({ error: "Rate limit exceeded (30 .skr lookups/min)" }, 429);
+      }
+      const body = (await request.json().catch(() => null)) as { domain?: string } | null;
+      if (!body?.domain || typeof body.domain !== "string") {
+        return jsonRes({ error: "Missing domain" }, 400);
+      }
+      let normalized: string;
+      try {
+        normalized = normalizeSkrDomainInput(body.domain);
+      } catch (err) {
+        return jsonRes({ error: err instanceof Error ? err.message : "Invalid .skr domain" }, 400);
+      }
+
+      const nowMs = Date.now();
+      const missUntil = skrForwardMissCache.get(normalized);
+      if (missUntil && missUntil > nowMs) {
+        return jsonRes({ error: `${normalized} is not registered or expired` }, 404);
+      }
+
+      try {
+        const resolved = await resolveSkrDomainForward(rpcUrl, normalized);
+        if (!resolved) {
+          skrForwardMissCache.set(normalized, nowMs + 60_000);
+          return jsonRes({ error: `${normalized} is not registered or expired` }, 404);
+        }
+        return jsonRes({
+          domain: resolved.domain,
+          address: resolved.address,
+          expiresAt: resolved.expiresAt,
+        });
+      } catch (err) {
+        return jsonRes(
+          {
+            error: "Solana Mainnet RPC unavailable during .skr resolution",
+            detail: err instanceof Error ? err.message : String(err),
+          },
+          503,
+        );
+      }
+    }
+
+    if (method === "POST" && path === "/v1/skr/resolve-address") {
+      if (!checkSkrRateLimit(request)) {
+        return jsonRes({ error: "Rate limit exceeded (30 .skr lookups/min)" }, 429);
+      }
+      const body = (await request.json().catch(() => null)) as { address?: string } | null;
+      if (!body?.address || typeof body.address !== "string" || !isAddress(body.address)) {
+        return jsonRes({ error: "Invalid Solana base58 address" }, 400);
+      }
+      const nowMs = Date.now();
+      const cached = skrReverseCache.get(body.address);
+      if (cached && cached.expiresAt > nowMs) {
+        if (!cached.value) {
+          return jsonRes({ error: "No .skr domain found for address" }, 404);
+        }
+        return jsonRes({
+          address: body.address,
+          domain: cached.value.domain,
+          isPrimary: cached.value.isPrimary,
+        });
+      }
+
+      try {
+        const resolved = await resolveSkrAddressReverse(rpcUrl, body.address);
+        skrReverseCache.set(body.address, { expiresAt: nowMs + 10 * 60_000, value: resolved });
+        if (!resolved) {
+          return jsonRes({ error: "No .skr domain found for address" }, 404);
+        }
+        return jsonRes({
+          address: body.address,
+          domain: resolved.domain,
+          isPrimary: resolved.isPrimary,
+        });
+      } catch (err) {
+        return jsonRes(
+          {
+            error: "Solana Mainnet RPC unavailable during .skr reverse lookup",
+            detail: err instanceof Error ? err.message : String(err),
+          },
+          503,
+        );
+      }
     }
 
     if (method === "POST" && path === "/v1/watch") {
@@ -1522,7 +1765,7 @@ export async function handleNeonApiRequest(
       ];
 
       const watchMints = nonExempt.map((h) => h.mint);
-      const [multiMap, auditMap, registry] = await Promise.all([
+      const [multiMap, auditMap, registry, existingTelRes] = await Promise.all([
         watchMints.length > 0
           ? fetchTokensMulti(apiKey, creditBuf.sqlLike, creditCap, watchMints).catch(() => new Map())
           : Promise.resolve(new Map()),
@@ -1530,7 +1773,16 @@ export async function handleNeonApiRequest(
           ? inspectMintsBatch(rpcUrl, watchMints).catch(() => new Map())
           : Promise.resolve(new Map()),
         hydrateRegistryForWallets(db, [auth.wallet, `drill:${auth.wallet}`]),
+        watchMints.length > 0
+          ? db
+              .query<{ mint: string; price_samples_json: string | null }>(
+                `SELECT mint, price_samples_json FROM token_telemetry WHERE mint IN (${watchMints.map((_, i) => `$${i + 1}`).join(", ")})`,
+                watchMints,
+              )
+              .catch(() => ({ rows: [], rowCount: 0 }))
+          : Promise.resolve({ rows: [] as Array<{ mint: string; price_samples_json: string | null }>, rowCount: 0 }),
       ]);
+      const existingSamplesByMint = new Map(existingTelRes.rows.map((r) => [r.mint, r.price_samples_json]));
 
       const stmts: SqlStatement[] = [
         { query: "DELETE FROM wallet_holdings WHERE wallet = $1", params: [auth.wallet] },
@@ -1563,7 +1815,13 @@ export async function handleNeonApiRequest(
         const watchPrice = multi?.priceUsd ?? h.priceUsd;
         const watchPrimaryRes = multi?.primaryPoolReserveUsd ?? h.reserveInUsd;
         const watchTotalRes = multi?.totalReserveUsd ?? h.reserveInUsd;
-        const watchRolling = updateRollingWindowSamples([], nowSec, watchPrice, watchPrimaryRes, watchTotalRes);
+        const watchRolling = updateRollingWindowSamples(
+          parseRollingSamples(existingSamplesByMint.get(h.mint) ?? null),
+          nowSec,
+          watchPrice,
+          watchPrimaryRes,
+          watchTotalRes,
+        );
         const evalRes = evaluateThreat({
           mint: h.mint,
           mintAudit: audit,
@@ -2580,7 +2838,12 @@ export async function handleNeonApiRequest(
           if (creditUsd > 0) {
             const targetMint = SAFE_HARBOR_MINTS[targetKey];
             const meta = SAFE_HARBOR_META[targetKey];
-            const deltaUi = targetKey === "Usdc" || targetKey === "Usdy" ? creditUsd : creditUsd / 3000;
+            const deltaUi =
+              targetKey === "Usdc" || targetKey === "Usdy"
+                ? creditUsd
+                : targetKey === "Gldx"
+                  ? creditUsd / 350
+                  : creditUsd / 3000;
             stmts.push({
               query: `INSERT INTO wallet_holdings
                       (wallet, mint, symbol, name, decimals, balance_raw, balance_ui, value_usd, price_change_24h, is_exempt, updated_at)

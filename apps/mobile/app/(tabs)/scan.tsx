@@ -4,7 +4,9 @@ import { useRouter } from 'expo-router'
 import React, { useState } from 'react'
 import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native'
 import { SafeAreaView } from 'react-native-safe-area-context'
+import { CoinGeckoAttribution } from '@/components/coingecko-attribution'
 import { ChevronRightGlyph } from '@/components/icons'
+import { QrScannerModal } from '@/components/qr-scanner-modal'
 import { useExit0Session } from '@/components/session-provider'
 import { TokenAvatar } from '@/components/token-avatar'
 import { MONO_FONT, STATUS_PALETTE, Theme } from '@/constants/theme'
@@ -16,6 +18,7 @@ const QUICK_SCAN_TOKENS: readonly { readonly mint: string; readonly symbol: stri
   { mint: 'EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm', symbol: 'WIF' },
   { mint: '7GCihgDB8fe6KNjn2MYtkzZcRjQy3t9GHdC8uHYmW2hr', symbol: 'POPCAT' },
   { mint: 'JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN', symbol: 'JUP' },
+  { mint: 'XsDoVfqeBukxuZHWhdvWHBhgEHjGNst4MLodqsJHzoB', symbol: 'TSLAx (RWA)' },
 ]
 
 export default function ScanTabScreen() {
@@ -23,6 +26,7 @@ export default function ScanTabScreen() {
   const { recentScans } = useExit0Session()
   const [scanInput, setScanInput] = useState('')
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
+  const [qrVisible, setQrVisible] = useState(false)
 
   function openScan(raw: string) {
     setErrorMsg(null)
@@ -85,6 +89,9 @@ export default function ScanTabScreen() {
               returnKeyType="search"
               onSubmitEditing={() => openScan(scanInput)}
             />
+            <Pressable testID="scan-qr-btn" style={styles.qrChip} onPress={() => setQrVisible(true)}>
+              <Text style={styles.qrChipText}>QR</Text>
+            </Pressable>
             <Pressable testID="scan-paste-btn" style={styles.pasteChip} onPress={() => void handlePaste()}>
               <Text style={styles.pasteChipText}>Paste</Text>
             </Pressable>
@@ -157,11 +164,15 @@ export default function ScanTabScreen() {
           </Text>
         </View>
 
-        <View style={styles.footer}>
-          <Text style={styles.attribution}>Data by CoinGecko API</Text>
-          <Text style={styles.disclaimer}>Exit0 computed risk signal — not a CoinGecko field</Text>
-        </View>
+        <CoinGeckoAttribution />
       </ScrollView>
+      <QrScannerModal
+        visible={qrVisible}
+        title="Scan Token QR"
+        hint="Point camera at a Solana mint or DEX QR code"
+        onClose={() => setQrVisible(false)}
+        onScanned={(rawValue) => openScan(rawValue)}
+      />
     </SafeAreaView>
   )
 }
@@ -199,6 +210,15 @@ const styles = StyleSheet.create({
     fontSize: 13,
     paddingVertical: 10,
   },
+  qrChip: {
+    backgroundColor: Theme.bg.surface,
+    borderColor: Theme.border.active,
+    borderWidth: 1,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    borderRadius: Theme.radius.sm,
+  },
+  qrChipText: { color: Theme.text.primary, fontSize: 12, fontWeight: '800' },
   pasteChip: {
     backgroundColor: Theme.accent.limeSoft,
     borderColor: Theme.accent.limeBorder,
