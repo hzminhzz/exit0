@@ -6,7 +6,8 @@ Exit0 is a native, non-custodial Android emergency wallet shield built for Solan
 
 > **[Data by CoinGecko API](https://www.coingecko.com/en/api)** — All risk scores, threat levels, and eject recommendations are **Exit0 computed risk signals — not CoinGecko fields**.
 
-- **Standalone Release APK (arm64-v8a):** [Download Latest GitHub Release APK](https://github.com/hzminhzz/exit0/releases/latest)
+- **Demo Video (1:17, on real Android 15 + MWA):** [Watch on X](https://x.com/Michaelvu04/status/2130499803629199449)
+- **Standalone Release APK (v1.0.1, arm64-v8a):** [Download Latest GitHub Release APK](https://github.com/hzminhzz/exit0/releases/latest)
 - **Live API:** `https://exit0-api.minhvh-coding.workers.dev` (`/health`, `/.well-known/assetlinks.json`, `/privacy`)
 - **Hosted Site & Privacy Policy (Firebase Hosting):** `https://exit0-8ceb0.web.app` ([Privacy Policy](https://exit0-8ceb0.web.app/privacy))
 - **Built for the Long Tail Hackathon (Dec 2026):** All code written from scratch starting December 7, 2026.
